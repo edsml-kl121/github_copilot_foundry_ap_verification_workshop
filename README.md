@@ -2,6 +2,8 @@
 
 Hands-on use and creation of Copilot agent harnesses for Thai AP document review with Microsoft Foundry and the Agent Framework. All Contoso invoices, policies and outcomes are synthetic.
 
+Test changes
+
 ## Bangchak agenda
 
 **10:00 AM-3:00 PM**, with lunch from **12:00-1:00 PM**.
