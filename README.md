@@ -54,3 +54,5 @@ npm run dev
 ```
 
 Open the Vite URL shown in the terminal. Vite proxies `/api` to the local backend. Run the offline API tests from the repository root with `python -m unittest src.backend.test_api -v`; build the frontend with `npm run build` in `src/frontend`.
+
+The manager dashboard and review queue are in the same workspace. After verifying an invoice, save it to the queue to track review status and notes; filter by outcome or review status and inspect outstanding checks. Queue records persist locally in `data/review_queue.sqlite3`, a separate SQLite database from the read-only, in-memory synthetic AP database. Queue updates only track review work; they do not change the AP database, approve an invoice, or execute payment. The API re-runs the workshop verification when creating a queue record, so its outcome always comes from `verify_invoice`.

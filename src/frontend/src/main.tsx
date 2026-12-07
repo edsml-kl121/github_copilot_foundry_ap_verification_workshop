@@ -40,6 +40,13 @@ type Result = {
   database_queries: DatabaseQuery[];
   net_payable_calculation: Calculation | null;
 };
+type ReviewStatus = keyof typeof t.reviewStatuses;
+type QueueItem = {
+  id: number; invoice: Invoice; verification: Result;
+  review_status: ReviewStatus; notes: string; created_at: string; updated_at: string;
+};
+type QueueList = { database: string; items: QueueItem[] };
+type QueueResponse = { database: string; item: QueueItem };
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   let response: Response;
@@ -76,6 +83,138 @@ function evidenceValue(item: Evidence) {
   }
   if (item.field === "variance_pct" && typeof item.value === "number" && item.value > 0) return `+${display(item.value)}`;
   return display(item.value);
+}
+
+function ReviewQueue({ refresh }: { refresh: number }) {
+  const [items, setItems] = useState<QueueItem[]>([]);
+  const [active, setActive] = useState<QueueItem | null>(null);
+  const [reviewStatus, setReviewStatus] = useState<ReviewStatus>("PENDING");
+  const [notes, setNotes] = useState("");
+  const [outcomeFilter, setOutcomeFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState("");
+  const [loading, setLoading] = useState("");
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const [listLoaded, setListLoaded] = useState(false);
+
+  async function loadQueue() {
+    setLoading(t.queueLoading);
+    setError("");
+    try {
+      setItems((await request<QueueList>("/api/review-queue")).items);
+      setListLoaded(true);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t.error);
+    } finally { setLoading(""); }
+  }
+  useEffect(() => { void loadQueue(); }, [refresh]);
+
+  async function selectItem(id: number) {
+    setLoading(t.queueLoading); setError(""); setMessage("");
+    try {
+      const item = (await request<QueueResponse>(`/api/review-queue/${id}`)).item;
+      setActive(item); setReviewStatus(item.review_status); setNotes(item.notes);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t.error);
+    } finally { setLoading(""); }
+  }
+
+  async function updateItem() {
+    if (!active) return;
+    setLoading(t.queueUpdating); setError(""); setMessage("");
+    try {
+      const item = (await request<QueueResponse>(`/api/review-queue/${active.id}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ review_status: reviewStatus, notes }),
+      })).item;
+      setActive(item);
+      setItems((current) => current.map((existing) => existing.id === item.id ? item : existing));
+      setMessage(t.queueUpdated);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t.error);
+    } finally { setLoading(""); }
+  }
+
+  const outstanding = items.filter((item) => item.review_status !== "DONE");
+  const issues = outstanding.reduce((sum, item) => sum + item.verification.checks.filter((check) => check.status !== "PASS").length, 0);
+  const filtered = items.filter((item) =>
+    (!outcomeFilter || item.verification.outcome === outcomeFilter) &&
+    (!statusFilter || item.review_status === statusFilter));
+  const pendingChecks = active?.verification.checks.filter((check) => check.status !== "PASS") ?? [];
+
+  return <section>
+    <h2>{t.queueTitle}</h2><p>{t.queueDatabase}</p>
+    <button type="button" disabled={!!loading} onClick={() => void loadQueue()}>{t.queueRefresh}</button>
+    {loading && <p role="status">{loading}</p>}
+    {error && <p role="alert" className="error">{error}</p>}
+    {message && <p role="status">{message}</p>}
+    {listLoaded && <>
+      <dl>
+        <div><dt>{t.queueTotal}</dt><dd>{items.length}</dd></div>
+        <div><dt>{t.queueAttention}</dt><dd>{outstanding.length}</dd></div>
+        <div><dt>{t.queueIssues}</dt><dd>{issues}</dd></div>
+      </dl>
+      <h3>{t.queueOutcomeCounts}</h3>
+      <ul>{Object.entries(t.outcomes).map(([outcome, label]) =>
+        <li key={outcome}>{label} ({outcome}): {items.filter((item) => item.verification.outcome === outcome).length}</li>)}</ul>
+      <h3>{t.queueStatusCounts}</h3>
+      <ul>{Object.entries(t.reviewStatuses).map(([status, label]) =>
+        <li key={status}>{label}: {items.filter((item) => item.review_status === status).length}</li>)}</ul>
+      <label htmlFor="queue-outcome">{t.queueFilterOutcome}</label>
+      <select id="queue-outcome" value={outcomeFilter} onChange={(event) => setOutcomeFilter(event.target.value)}>
+        <option value="">{t.queueAll}</option>
+        {Object.entries(t.outcomes).map(([value, label]) => <option key={value} value={value}>{label} ({value})</option>)}
+      </select>
+      <label htmlFor="queue-status">{t.queueFilterStatus}</label>
+      <select id="queue-status" value={statusFilter} onChange={(event) => setStatusFilter(event.target.value)}>
+        <option value="">{t.queueAll}</option>
+        {Object.entries(t.reviewStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+      {filtered.length === 0 ? <p>{t.queueEmpty}</p> : <div className="table-wrap"><table>
+        <thead><tr>{[t.invoiceNumber, t.vendorName, t.outcome, t.reviewStatus, t.queueIssues, t.queueDetails].map((label) => <th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{filtered.map((item) => <tr key={item.id}>
+          <td>{display(item.invoice.invoice_number)}</td><td>{display(item.invoice.vendor_name)}</td>
+          <td>{t.outcomes[item.verification.outcome]} ({item.verification.outcome})</td>
+          <td>{t.reviewStatuses[item.review_status]}</td>
+          <td>{item.verification.checks.filter((check) => check.status !== "PASS").length}</td>
+          <td><button type="button" disabled={!!loading} onClick={() => void selectItem(item.id)}>{t.queueView}</button></td>
+        </tr>)}</tbody>
+      </table></div>}
+    </>}
+    {active && <div>
+      <h3>{t.queueDetails}: {active.invoice.invoice_number}</h3>
+      <dl>{([
+        [t.invoiceDate, active.invoice.invoice_date], [t.dueDate, active.invoice.due_date],
+        [t.poNumber, active.invoice.po_number], [t.vendorName, active.invoice.vendor_name],
+        [t.vendorTaxId, active.invoice.vendor_tax_id], [t.buyerTaxId, active.invoice.buyer_tax_id],
+        [t.bankName, active.invoice.bank_name], [t.bankAccount, active.invoice.bank_account],
+        [t.currency, active.invoice.currency], [t.subtotal, active.invoice.subtotal],
+        [t.vat, active.invoice.vat], [t.total, active.invoice.total],
+      ] as [string, string | number | null | undefined][]).map(([label, value]) =>
+        <div key={label}><dt>{label}</dt><dd>{display(value)}</dd></div>)}</dl>
+      <h3>{t.lines}</h3>
+      <div className="table-wrap"><table>
+        <thead><tr>{[t.lineNo, t.itemCode, t.description, t.quantity, t.unitPrice, t.amount].map((label) => <th key={label}>{label}</th>)}</tr></thead>
+        <tbody>{active.invoice.lines.map((line, index) => <tr key={`${line.line_no}-${index}`}>
+          {[line.line_no, line.item_code, line.description, line.quantity, line.unit_price, line.amount].map((value, i) => <td key={i}>{display(value)}</td>)}
+        </tr>)}</tbody>
+      </table></div>
+      <p>{t.outcome}: {t.outcomes[active.verification.outcome]} ({active.verification.outcome})</p>
+      <h3>{t.queueIssues}</h3>
+      {pendingChecks.length ? <ul className="checks">{pendingChecks.map((check, index) => <li key={`${check.id}-${index}`}>
+        <strong>{check.id} · {t.section} {check.section} · {t.status[check.status as keyof typeof t.status] ?? check.status}</strong>
+        <p>{t.checkDescriptions[check.id]?.[check.status] ?? t.unknownCheck}</p>
+        <details><summary>{t.original}</summary><p>{check.detail}</p></details>
+      </li>)}</ul> : <p>{t.queueNoIssues}</p>}
+      <label htmlFor="review-status">{t.reviewStatus}</label>
+      <select id="review-status" disabled={!!loading} value={reviewStatus} onChange={(event) => setReviewStatus(event.target.value as ReviewStatus)}>
+        {Object.entries(t.reviewStatuses).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+      </select>
+      <label htmlFor="review-notes">{t.queueNotes}</label>
+      <textarea id="review-notes" disabled={!!loading} maxLength={4000} value={notes} onChange={(event) => setNotes(event.target.value)} />
+      <button type="button" disabled={!!loading} onClick={() => void updateItem()}>{t.queueUpdate}</button>
+    </div>}
+  </section>;
 }
 
 function App() {
@@ -132,6 +271,8 @@ function App() {
       </div>)}
     </div>;
   }
+  const [queueRefresh, setQueueRefresh] = useState(0);
+  const [saved, setSaved] = useState(false);
 
   async function loadList() {
     setLoading(t.loading);
@@ -151,6 +292,7 @@ function App() {
     setSelected(number);
     setInvoice(null);
     setResult(null);
+    setSaved(false);
     setError("");
     if (!number) return;
     setLoading(t.loading);
@@ -165,6 +307,7 @@ function App() {
   async function verify() {
     if (!invoice) return;
     setResult(null);
+    setSaved(false);
     setError("");
     setLoading(t.verifyLoading);
     try {
@@ -173,6 +316,19 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ invoice }),
       }));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t.error);
+    } finally { setLoading(""); }
+  }
+
+  async function saveToQueue() {
+    if (!invoice || !result) return;
+    setError(""); setSaved(false); setLoading(t.queueSaving);
+    try {
+      await request<QueueResponse>("/api/review-queue", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ invoice }),
+      });
+      setSaved(true); setQueueRefresh((current) => current + 1);
     } catch (e) {
       setError(e instanceof Error ? e.message : t.error);
     } finally { setLoading(""); }
@@ -194,6 +350,7 @@ function App() {
       <section><h2>{t.beforeTitle}</h2><p>{t.before}</p></section>
       <section><h2>{t.afterTitle}</h2><p>{t.after}</p></section>
     </div>
+    <ReviewQueue refresh={queueRefresh} />
     <section>
       <h2>{t.sampleTitle}</h2>
       <label htmlFor="sample">{t.select}</label>
@@ -220,6 +377,8 @@ function App() {
     {result && <section>
       <h2>{t.result}</h2>
       <p><strong>{t.outcome}: {result.outcome}</strong> — {t.outcomes[result.outcome]}</p>
+      <button type="button" disabled={!!loading || saved} onClick={() => void saveToQueue()}>{t.queueSave}</button>
+      {saved && <p role="status">{t.queueSaved}</p>}
       <p><strong>{t.approver}:</strong> {t.approvers[result.approver.split(" (")[0]]} ({result.approver})</p>
       <h3>{t.wht}</h3>
       {result.withholding_tax ? <dl>

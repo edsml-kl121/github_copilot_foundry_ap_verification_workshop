@@ -5,6 +5,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.exceptions import RequestValidationError
@@ -66,6 +67,13 @@ class VerifyRequest(BaseModel):
     invoice: Invoice
 
 
+class ReviewUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    review_status: Literal["PENDING", "IN_REVIEW", "DONE"]
+    notes: str = Field(max_length=4000)
+
+
 @contextmanager
 def read_only_database():
     conn = sqlite3.connect(":memory:")
@@ -117,3 +125,89 @@ def verify(request: VerifyRequest):
         captured = CapturedDatabase(conn)
         result = verify_invoice(captured, invoice)
         return enrich_result(result, invoice, sample_key, captured.queries)
+
+
+@contextmanager
+def queue_database():
+    path = getattr(app.state, "queue_db_path", DATA / "review_queue.sqlite3")
+    conn = None
+    try:
+        conn = sqlite3.connect(path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("""CREATE TABLE IF NOT EXISTS review_items (
+            id INTEGER PRIMARY KEY,
+            invoice TEXT NOT NULL,
+            verification TEXT NOT NULL,
+            review_status TEXT NOT NULL DEFAULT 'PENDING',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+            updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )""")
+        yield conn
+        conn.commit()
+    except sqlite3.Error as exc:
+        raise HTTPException(status_code=500, detail="ไม่สามารถใช้งานฐานข้อมูลคิวตรวจทาน กรุณาลองอีกครั้ง") from exc
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+QUEUE_METADATA = {
+    "database": "review_queue",
+    "database_description": "ฐานข้อมูล SQLite สำหรับคิวตรวจทาน แยกจากฐานข้อมูล AP สมมติแบบอ่านอย่างเดียว",
+}
+
+
+def queue_item(row):
+    item = dict(row)
+    item["invoice"] = json.loads(item["invoice"])
+    item["verification"] = json.loads(item["verification"])
+    return item
+
+
+@app.post("/api/review-queue")
+def create_review_item(request: VerifyRequest):
+    invoice = request.invoice.model_dump(mode="json")
+    with read_only_database() as conn:
+        verification = verify_invoice(conn, invoice)
+    with queue_database() as conn:
+        cursor = conn.execute(
+            "INSERT INTO review_items (invoice, verification) VALUES (?, ?)",
+            (json.dumps(invoice, ensure_ascii=False), json.dumps(verification, ensure_ascii=False)),
+        )
+        item = queue_item(conn.execute("SELECT * FROM review_items WHERE id = ?", (cursor.lastrowid,)).fetchone())
+    return {**QUEUE_METADATA, "item": item}
+
+
+@app.get("/api/review-queue")
+def list_review_items():
+    with queue_database() as conn:
+        items = [queue_item(row) for row in conn.execute("SELECT * FROM review_items ORDER BY id DESC")]
+    return {**QUEUE_METADATA, "items": items}
+
+
+def find_review_item(conn, item_id: int):
+    row = conn.execute("SELECT * FROM review_items WHERE id = ?", (item_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=400, detail="ไม่พบรายการในคิวตรวจทาน")
+    return queue_item(row)
+
+
+@app.get("/api/review-queue/{item_id}")
+def get_review_item(item_id: int):
+    with queue_database() as conn:
+        item = find_review_item(conn, item_id)
+    return {**QUEUE_METADATA, "item": item}
+
+
+@app.patch("/api/review-queue/{item_id}")
+def update_review_item(item_id: int, request: ReviewUpdate):
+    with queue_database() as conn:
+        find_review_item(conn, item_id)
+        conn.execute(
+            """UPDATE review_items SET review_status = ?, notes = ?,
+               updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE id = ?""",
+            (request.review_status, request.notes, item_id),
+        )
+        item = find_review_item(conn, item_id)
+    return {**QUEUE_METADATA, "item": item}
