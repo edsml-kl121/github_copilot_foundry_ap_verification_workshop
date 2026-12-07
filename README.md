@@ -32,3 +32,23 @@ Labs 1-5 take 3 hours, including the two 15-minute breaks. Set up GitHub/Copilot
 - Create a Foundry policy agent and visualize Agent Framework graph routing, human review and multi-agent handoffs.
 
 Only the workshop rules determine invoice outcomes. The exercises do not approve invoices or make payments.
+
+## Contoso AP Verify walking skeleton
+
+The local app loads synthetic JSON examples (it does not read their PDFs) and checks them against an in-memory, read-only copy of the workshop database. The outcomes and thresholds are examples, not confirmed client rules. It does not approve or make payments.
+
+With the Python dependencies installed in an existing environment (using `uv pip install --python <existing-python> -r requirements.txt`), run from the repository root:
+
+```sh
+python -m uvicorn src.backend.main:app --port 8000
+```
+
+In another terminal:
+
+```sh
+cd src/frontend
+npm ci
+npm run dev
+```
+
+Open the Vite URL shown in the terminal. Vite proxies `/api` to the local backend. Run the offline API tests from the repository root with `python -m unittest src.backend.test_api -v`; build the frontend with `npm run build` in `src/frontend`.
