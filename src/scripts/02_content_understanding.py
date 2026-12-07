@@ -16,6 +16,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 try:
@@ -238,7 +239,8 @@ def _extract_bank_details(content: str) -> tuple[str | None, str | None]:
 
 def extract_layout_genai(file_path: Path, cfg: dict[str, str]) -> dict:
     """Method A: prebuilt-layout Markdown, then a chat model with a strict JSON schema."""
-    markdown = analyze_file(file_path, "prebuilt-layout", cfg).get("markdown", "")
+    layout = analyze_file(file_path, "prebuilt-layout", cfg)
+    markdown = layout.get("markdown", "")
     if not markdown.strip():
         raise ValueError("Content Understanding Layout returned no invoice text.")
     extracted = json_response(
@@ -261,6 +263,40 @@ def extract_layout_genai(file_path: Path, cfg: dict[str, str]) -> dict:
         bank_name, bank_account = _extract_bank_details(markdown)
         extracted["bank_name"] = extracted.get("bank_name") or bank_name
         extracted["bank_account"] = bank_account
+    # A unique literal match is only a candidate, not an AI field bounding box.
+    provenance = {}
+    values = [(key, extracted.get(key)) for key in HEADER_FIELDS]
+    values += [(f"lines[{index}].{key}", line.get(key))
+               for index, line in enumerate(extracted.get("lines") or [])
+               for key in LINE_FIELDS]
+    for key, value in values:
+        matches = []
+        if isinstance(value, str) and len(value) >= 4:
+            matches = [(match.start(), match.group()) for match in re.finditer(re.escape(value), markdown)]
+        elif isinstance(value, (int, float)) and not isinstance(value, bool) and abs(value) >= 10:
+            for match in re.finditer(r"(?<![\d.,])\d[\d,]*(?:\.\d+)?(?![\d.,])", markdown):
+                try:
+                    if Decimal(match.group().replace(",", "")) == Decimal(str(value)):
+                        matches.append((match.start(), match.group()))
+                except InvalidOperation:
+                    continue
+        if len(matches) != 1:
+            continue
+        start, text = matches[0]
+        end = start + len(text)
+        pages = [page for page in layout.get("pages", []) if any(
+            span.get("offset", -1) <= start and end <= span.get("offset", -1) + span.get("length", 0)
+            for span in page.get("spans", []))]
+        if len(pages) != 1 or not isinstance(pages[0].get("pageNumber"), int):
+            continue
+        page = pages[0]
+        positions = [word["source"] for word in page.get("words", [])
+                     if isinstance(word.get("source"), str)
+                     and word.get("span", {}).get("offset", -1) >= start
+                     and word.get("span", {}).get("offset", -1) + word.get("span", {}).get("length", 0) <= end]
+        provenance[key] = {"page": page["pageNumber"], "text": text,
+                           "position": positions or None}
+    extracted["_provenance"] = provenance
     extracted["_method"] = "layout-genai"
     return extracted
 
