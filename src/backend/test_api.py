@@ -16,6 +16,108 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
 
+    def test_upload_extracts_invoice_and_reports_provenance_without_azure(self):
+        invoice = self.client.get("/api/samples/INV-TTS-2026-118").json()
+        extracted = {**invoice, "_method": "layout-genai",
+                     "_provenance": {"invoice_number": {"page": 2, "text": "INV-TTS-2026-118"}}}
+        with patch("src.scripts.workshop_api.extract_invoice", return_value=extracted) as extract:
+            response = self.client.post("/api/documents/extract", files={
+                "file": ("invoice.pdf", b"%PDF-1.4\nfixture", "application/pdf"),
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["invoice"], invoice)
+        self.assertEqual(response.json()["provenance"]["invoice_number"]["page"], 2)
+        self.assertIsNone(response.json()["provenance"]["total"]["page"])
+        self.assertEqual(extract.call_args.kwargs["method"], "layout-genai")
+
+    def test_layout_page_provenance_is_grounded_in_actual_page_spans(self):
+        from src.scripts import workshop_api
+        module = workshop_api._load("02_content_understanding.py", "test_content_understanding")
+        invoice = self.client.get("/api/samples/INV-TTS-2026-118").json()
+        markdown = "หน้าหนึ่ง\nINV-TTS-2026-118\n"
+        layout = {"markdown": markdown, "pages": [
+            {"pageNumber": 1, "spans": [{"offset": 0, "length": 9}]},
+            {"pageNumber": 2, "spans": [{"offset": 9, "length": len(markdown) - 9}]},
+        ]}
+        with patch.object(workshop_api, "_load", return_value=module), \
+             patch.object(workshop_api, "config", return_value={"chat_deployment": "stub"}), \
+             patch.object(module, "analyze_file", return_value=layout), \
+             patch.object(module, "client_for"), \
+             patch.object(module, "json_response", return_value=invoice):
+            response = self.client.post("/api/documents/extract", files={
+                "file": ("invoice.pdf", b"%PDF-1.4\nfixture", "application/pdf"),
+            })
+        self.assertEqual(response.status_code, 200)
+        provenance = response.json()["provenance"]
+        self.assertEqual(provenance["invoice_number"]["page"], 2)
+        self.assertEqual(provenance["invoice_number"]["text"], "INV-TTS-2026-118")
+        self.assertIsNone(provenance["total"]["page"])
+
+    def test_numeric_layout_match_uses_printed_text_and_no_ambiguous_page(self):
+        from src.scripts import workshop_api
+        module = workshop_api._load("02_content_understanding.py", "test_content_understanding")
+        invoice = self.client.get("/api/samples/INV-TTS-2026-118").json()
+        markdown = "ยอดรวม 92,020.00\nราคา 1,250.00 และ 1,250.00"
+        layout = {"markdown": markdown, "pages": [{"pageNumber": 1,
+                  "spans": [{"offset": 0, "length": len(markdown)}]}]}
+        with patch.object(workshop_api, "_load", return_value=module), \
+             patch.object(workshop_api, "config", return_value={"chat_deployment": "stub"}), \
+             patch.object(module, "analyze_file", return_value=layout), \
+             patch.object(module, "client_for"), \
+             patch.object(module, "json_response", return_value=invoice):
+            response = self.client.post("/api/documents/extract", files={
+                "file": ("invoice.pdf", b"%PDF-1.4", "application/pdf"),
+            })
+        provenance = response.json()["provenance"]
+        self.assertEqual(provenance["total"]["text"], "92,020.00")
+        self.assertEqual(provenance["total"]["page"], 1)
+        self.assertIsNone(provenance["lines[0].unit_price"]["page"])
+
+    def test_upload_rejects_bad_files_and_hides_extraction_errors(self):
+        response = self.client.post("/api/documents/extract", json={"file": "not a file"})
+        self.assertEqual(response.status_code, 400)
+        self.assertRegex(response.json()["detail"], r"[\u0e00-\u0e7f]")
+        for name, content in (("bad.txt", b"hello"), ("bad.pdf", b"not a pdf"),
+                              ("large.pdf", b"%PDF-" + b"x" * (10 * 1024 * 1024))):
+            with self.subTest(name=name):
+                response = self.client.post("/api/documents/extract", files={"file": (name, content)})
+                self.assertEqual(response.status_code, 400)
+                self.assertRegex(response.json()["detail"], r"[\u0e00-\u0e7f]")
+        with patch("src.scripts.workshop_api.extract_invoice", side_effect=RuntimeError("secret")):
+            response = self.client.post("/api/documents/extract", files={"file": ("x.png", b"\x89PNG\r\n\x1a\n")})
+        self.assertEqual(response.status_code, 502)
+        self.assertNotIn("secret", response.text)
+
+    def test_image_never_claims_pdf_page_and_missing_fields_remain_editable(self):
+        invoice = self.client.get("/api/samples/INV-TTS-2026-118").json()
+        invoice["invoice_number"] = None
+        invoice["total"] = None
+        invoice["_provenance"] = {"vendor_name": {"page": 1, "text": "ผู้ขาย"}}
+        with patch("src.scripts.workshop_api.extract_invoice", return_value=invoice):
+            response = self.client.post("/api/documents/extract", files={
+                "file": ("invoice.png", b"\x89PNG\r\n\x1a\nimage", "image/png"),
+            })
+        self.assertEqual(response.status_code, 200)
+        self.assertIsNone(response.json()["invoice"]["invoice_number"])
+        self.assertIsNone(response.json()["invoice"]["total"])
+        self.assertIsNone(response.json()["provenance"]["vendor_name"]["page"])
+        self.assertEqual(response.json()["provenance"]["vendor_name"]["text"], "ผู้ขาย")
+        self.assertEqual(self.client.post("/api/verify", json={"invoice": response.json()["invoice"]}).status_code, 400)
+
+    def test_malformed_extraction_returns_thai_error(self):
+        with patch("src.scripts.workshop_api.extract_invoice", return_value={"lines": [None]}):
+            response = self.client.post("/api/documents/extract", files={
+                "file": ("invoice.pdf", b"%PDF-1.4", "application/pdf"),
+            })
+        self.assertEqual(response.status_code, 502)
+        self.assertRegex(response.json()["detail"], r"[\u0e00-\u0e7f]")
+
+    def test_sample_document_is_served_only_for_known_invoice(self):
+        response = self.client.get("/api/samples/INV-TTS-2026-118/document")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.content.startswith(b"%PDF-"))
+        self.assertEqual(self.client.get("/api/samples/unknown/document").status_code, 400)
+
     def test_queue_saves_verified_invoice_and_lists_it(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
             app.state.queue_db_path = Path(directory) / "queue.sqlite3"

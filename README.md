@@ -39,6 +39,10 @@ The local app loads synthetic JSON examples (it does not read their PDFs) and ch
 
 Verification cards show the compared fields, source paths or database query links, rule sections and calculation inputs. JSON provenance is shown only when the submitted invoice matches a workshop fixture; a PDF-named JSON key is not OCR or page evidence. Policy page numbers are not claimed. The query panel displays the actual parameterized reads and returned rows in execution order, including empty and fallback searches. The synthetic SQLite database is not a live ERP.
 
+Upload a PDF, PNG or JPEG (up to 10 MB) to extract invoice fields using the existing Layout + GenAI workshop API. This requires the server-side Foundry/Content Understanding configuration in `.env`; uploads are sent to those services. The temporary server copy is deleted after extraction, and the viewer retains the selected file only in the current browser session. Review and edit extracted values before verification. Sample PDFs are viewable for reference but sample values still come from JSON, not OCR.
+
+Page evidence is shown only when the extracted value uniquely matches actual Layout text within a returned page span. Such matches are candidates, not verified field locations; ambiguous, normalized or missing values have no page claim. Images are never given PDF page numbers. Edits retain their original source separately, and any previous verification is marked stale until the current values are verified again. No AI output determines the outcome.
+
 With the Python dependencies installed in an existing environment (using `uv pip install --python <existing-python> -r requirements.txt`), run from the repository root:
 
 ```sh

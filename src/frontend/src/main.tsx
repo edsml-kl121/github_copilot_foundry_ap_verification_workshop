@@ -47,6 +47,8 @@ type QueueItem = {
 };
 type QueueList = { database: string; items: QueueItem[] };
 type QueueResponse = { database: string; item: QueueItem };
+type Provenance = Record<string, { page: number | null; text: string | null; position: string[] | null }>;
+type DocumentView = { name: string; url: string; image: boolean; sample: boolean };
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   let response: Response;
@@ -70,6 +72,20 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
   } catch {
     throw new Error(t.error);
   }
+}
+
+async function requestDocument(url: string): Promise<Blob> {
+  let response: Response;
+  try { response = await fetch(url); } catch { throw new Error(t.error); }
+  if (!response.ok) {
+    let message: string = t.error;
+    try {
+      const body: unknown = await response.json();
+      if (body && typeof body === "object" && "detail" in body && typeof body.detail === "string") message = body.detail;
+    } catch { /* Use the Thai fallback. */ }
+    throw new Error(message);
+  }
+  return response.blob();
 }
 
 function display(value: string | number | null | undefined) {
@@ -226,6 +242,44 @@ function App() {
   const [error, setError] = useState("");
   const [listFailed, setListFailed] = useState(false);
   const [queriesOpen, setQueriesOpen] = useState(false);
+  const [original, setOriginal] = useState<Invoice | null>(null);
+  const [provenance, setProvenance] = useState<Provenance>({});
+  const [documentView, setDocumentView] = useState<DocumentView | null>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [viewerPage, setViewerPage] = useState<number | null>(null);
+  const [stale, setStale] = useState(false);
+  const [lineStructureChanged, setLineStructureChanged] = useState(false);
+
+  useEffect(() => () => {
+    if (documentView?.url.startsWith("blob:")) URL.revokeObjectURL(documentView.url);
+  }, [documentView]);
+
+  function valueAt(item: Invoice | null, path: string): unknown {
+    if (!item) return null;
+    const line = /^lines\[(\d+)\]\.(\w+)$/.exec(path);
+    if (line) return item.lines[Number(line[1])]?.[line[2] as keyof Line] ?? null;
+    return item[path as keyof Invoice] ?? null;
+  }
+
+  function originView(path: string, previous = false) {
+    const source = provenance[path];
+    if (!previous && path.startsWith("lines[") && lineStructureChanged) return <small>{t.sourceEdited} · {t.changedLines}</small>;
+    const edited = !previous && valueAt(invoice, path) !== valueAt(original, path);
+    const initial = documentView && !documentView.sample ? t.sourceDocument : t.sampleSource;
+    return <small>
+      {edited && <>{t.sourceEdited} · {t.originalValue}: {display(valueAt(original, path) as string | number | null)} · </>}
+      {initial}{documentView && <> · {documentView.name}</>}
+      {documentView?.sample && <> · ground_truth.json · $[{JSON.stringify(`${selected}.pdf`)}].{path} · {t.noOcr}</>}
+      {documentView && !documentView.sample && <>
+        {" · "}{documentView.image ? t.image : source?.page ? `${t.page} ${source.page}` : t.noPage}
+        {source?.text && <> · {t.candidate}: {source.text}</>}
+        {source?.position && <> · {t.position}: {source.position.join(", ")}</>}
+        {source?.page && !documentView.image && <button className="link-button" type="button" onClick={() => {
+          setViewerPage(source.page); document.getElementById("document-viewer")?.scrollIntoView();
+        }}>{t.openPage}</button>}
+      </>}
+    </small>;
+  }
 
   function jumpQuery(index: number) {
     setQueriesOpen(true);
@@ -233,6 +287,10 @@ function App() {
   }
 
   function sourceView(source: Source) {
+    if ((source.kind === "sample_json" || source.kind === "request") && source.path && original) {
+      const path = source.path.replace(/^\$\.invoice\./, "").replace(/^\$\[.*?\]\./, "");
+      return originView(path);
+    }
     if (source.kind === "sample_json") return <>{t.sampleSource}: data/invoices/{source.filename} · {source.path}<br />{t.noOcr}</>;
     if (source.kind === "request") return <>{t.requestSource}: {source.path}<br />{t.noOcr}</>;
     if (source.kind === "rule") return <>{t.ruleSource}</>;
@@ -292,16 +350,49 @@ function App() {
     setSelected(number);
     setInvoice(null);
     setResult(null);
+    setOriginal(null); setProvenance({}); setDocumentView(null); setViewerPage(null);
+    setStale(false); setLineStructureChanged(false);
     setSaved(false);
     setError("");
     if (!number) return;
     setLoading(t.loading);
     try {
-      setInvoice(await request<Invoice>(`/api/samples/${encodeURIComponent(number)}`));
+      const loaded = await request<Invoice>(`/api/samples/${encodeURIComponent(number)}`);
+      const pdf = await requestDocument(`/api/samples/${encodeURIComponent(number)}/document`);
+      setInvoice(loaded); setOriginal(structuredClone(loaded));
+      setDocumentView({ name: `${number}.pdf`, url: URL.createObjectURL(pdf), image: false, sample: true });
     } catch (e) {
       setSelected("");
       setError(e instanceof Error ? e.message : t.error);
     } finally { setLoading(""); }
+  }
+
+  async function upload() {
+    if (!file) return;
+    setError(""); setLoading(t.extracting); setInvoice(null); setOriginal(null); setResult(null);
+    setSaved(false); setSelected(""); setDocumentView(null); setProvenance({});
+    setStale(false); setLineStructureChanged(false); setViewerPage(null);
+    try {
+      const form = new FormData(); form.append("file", file);
+      const response = await request<{ invoice: Invoice; provenance: Provenance }>("/api/documents/extract", { method: "POST", body: form });
+      setInvoice(response.invoice); setOriginal(structuredClone(response.invoice)); setProvenance(response.provenance);
+      setDocumentView({ name: file.name, url: URL.createObjectURL(file), image: !file.name.toLowerCase().endsWith(".pdf"), sample: false });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t.error);
+    } finally { setLoading(""); }
+  }
+
+  function updateField(key: keyof Invoice, value: string, numeric: boolean) {
+    setInvoice(current => current ? { ...current, [key]: numeric ? (value === "" ? null : Number(value)) : (value || null) } : current);
+    if (result) setStale(true);
+    setSaved(false);
+  }
+
+  function updateLine(index: number, key: keyof Line, value: string, numeric: boolean) {
+    setInvoice(current => current ? { ...current, lines: current.lines.map((line, i) =>
+      i === index ? { ...line, [key]: numeric ? (value === "" ? null : Number(value)) : (value || null) } : line) } : current);
+    if (result) setStale(true);
+    setSaved(false);
   }
 
   async function verify() {
@@ -316,13 +407,14 @@ function App() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ invoice }),
       }));
+      setStale(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : t.error);
     } finally { setLoading(""); }
   }
 
   async function saveToQueue() {
-    if (!invoice || !result) return;
+    if (!invoice || !result || stale) return;
     setError(""); setSaved(false); setLoading(t.queueSaving);
     try {
       await request<QueueResponse>("/api/review-queue", {
@@ -334,14 +426,18 @@ function App() {
     } finally { setLoading(""); }
   }
 
-  const fields: [string, string | number | null | undefined][] = invoice ? [
-    [t.invoiceNumber, invoice.invoice_number], [t.invoiceDate, invoice.invoice_date],
-    [t.dueDate, invoice.due_date], [t.poNumber, invoice.po_number],
-    [t.vendorName, invoice.vendor_name], [t.vendorTaxId, invoice.vendor_tax_id],
-    [t.buyerTaxId, invoice.buyer_tax_id], [t.bankName, invoice.bank_name],
-    [t.bankAccount, invoice.bank_account], [t.currency, invoice.currency],
-    [t.subtotal, invoice.subtotal], [t.vat, invoice.vat], [t.total, invoice.total],
-  ] : [];
+  const fields: [keyof Invoice, string, boolean][] = [
+    ["invoice_number", t.invoiceNumber, false], ["invoice_date", t.invoiceDate, false],
+    ["due_date", t.dueDate, false], ["po_number", t.poNumber, false],
+    ["vendor_name", t.vendorName, false], ["vendor_tax_id", t.vendorTaxId, false],
+    ["buyer_tax_id", t.buyerTaxId, false], ["bank_name", t.bankName, false],
+    ["bank_account", t.bankAccount, false], ["currency", t.currency, false],
+    ["subtotal", t.subtotal, true], ["vat", t.vat, true], ["total", t.total, true],
+  ];
+  const lineFields: [keyof Line, string, boolean][] = [
+    ["line_no", t.lineNo, true], ["item_code", t.itemCode, false], ["description", t.description, false],
+    ["quantity", t.quantity, true], ["unit_price", t.unitPrice, true], ["amount", t.amount, true],
+  ];
 
   return <main>
     <header><h1>{t.title}</h1><p>{t.subtitle}</p><p>{t.context}</p></header>
@@ -352,6 +448,11 @@ function App() {
     </div>
     <ReviewQueue refresh={queueRefresh} />
     <section>
+      <h2>{t.uploadTitle}</h2>
+      <label htmlFor="document-file">{t.uploadLabel}</label>
+      <input id="document-file" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg"
+        disabled={!!loading} onChange={(event) => setFile(event.target.files?.[0] ?? null)} />
+      <button type="button" disabled={!!loading || !file} onClick={() => void upload()}>{t.extract}</button>
       <h2>{t.sampleTitle}</h2>
       <label htmlFor="sample">{t.select}</label>
       <select id="sample" value={selected} disabled={!!loading || listFailed} onChange={(event) => void loadSample(event.target.value)}>
@@ -362,19 +463,53 @@ function App() {
       {loading && <p role="status">{loading}</p>}
       {error && <p role="alert" className="error">{error}</p>}
       {invoice && <>
-        <h3>{t.fields}</h3>
-        <dl>{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{display(value)}</dd></div>)}</dl>
+        {documentView && <div id="document-viewer">
+          <h3>{t.viewer}: {documentView.name}</h3>
+          <p>{documentView.sample ? t.sampleViewer : t.extractedNotice}</p>
+          {documentView.image ? <img className="document-image" src={documentView.url} alt={t.viewer} /> :
+            <iframe title={t.viewer} className="document-frame" src={`${documentView.url}${viewerPage ? `#page=${viewerPage}` : ""}`} />}
+        </div>}
+        <h3>{documentView?.sample ? t.fields : t.extractedFields}</h3>
+        <p>{t.editFields}</p>
+        <div className="edit-grid">{fields.map(([key, label, numeric]) => <div key={key}>
+          <label htmlFor={`field-${key}`}>{label}</label>
+          <input id={`field-${key}`} type={numeric ? "number" : "text"} step={numeric ? "any" : undefined}
+            disabled={!!loading} value={String(invoice[key] ?? "")}
+            onChange={(event) => updateField(key, event.target.value, numeric)} />
+          <div>{originView(key)}</div>
+        </div>)}</div>
         <h3>{t.lines}</h3>
-        <div className="table-wrap"><table>
-          <thead><tr>{[t.lineNo, t.itemCode, t.description, t.quantity, t.unitPrice, t.amount].map((label) => <th key={label}>{label}</th>)}</tr></thead>
-          <tbody>{invoice.lines.map((line, index) => <tr key={`${line.line_no}-${index}`}>
-            {[line.line_no, line.item_code, line.description, line.quantity, line.unit_price, line.amount].map((value, i) => <td key={i}>{display(value)}</td>)}
-          </tr>)}</tbody>
-        </table></div>
+        {lineStructureChanged && <details><summary>{t.changedLines} · {t.originalValue}</summary>
+          {original?.lines.map((line, index) => <div key={index}>
+            <strong>{t.lines} {index + 1}</strong>
+            {lineFields.map(([key, label]) => <div key={key}>
+              {label}: {display(line[key])} · {originView(`lines[${index}].${key}`, true)}
+            </div>)}
+          </div>)}
+        </details>}
+        {invoice.lines.map((line, index) => <fieldset key={index}>
+          <legend>{t.lines} {index + 1}</legend>
+          <div className="edit-grid">{lineFields.map(([key, label, numeric]) => <div key={key}>
+            <label htmlFor={`line-${index}-${key}`}>{label}</label>
+            <input id={`line-${index}-${key}`} type={numeric ? "number" : "text"} step={numeric ? "any" : undefined}
+              disabled={!!loading} value={String(line[key] ?? "")}
+              onChange={(event) => updateLine(index, key, event.target.value, numeric)} />
+            <div>{originView(`lines[${index}].${key}`)}</div>
+          </div>)}</div>
+          <button type="button" disabled={!!loading} onClick={() => {
+            setInvoice({ ...invoice, lines: invoice.lines.filter((_, i) => i !== index) });
+            setLineStructureChanged(true); if (result) setStale(true); setSaved(false);
+          }}>{t.removeLine}</button>
+        </fieldset>)}
+        <button type="button" disabled={!!loading} onClick={() => {
+          setInvoice({ ...invoice, lines: [...invoice.lines, { line_no: invoice.lines.length + 1, item_code: "", description: "", quantity: 0, unit_price: 0, amount: 0 }] });
+          setLineStructureChanged(true); if (result) setStale(true); setSaved(false);
+        }}>{t.addLine}</button>
         <button type="button" disabled={!!loading} onClick={() => void verify()}>{t.verify}</button>
+        {stale && <p role="status">{t.stale}</p>}
       </>}
     </section>
-    {result && <section>
+    {result && !stale && <section>
       <h2>{t.result}</h2>
       <p><strong>{t.outcome}: {result.outcome}</strong> — {t.outcomes[result.outcome]}</p>
       <button type="button" disabled={!!loading || saved} onClick={() => void saveToQueue()}>{t.queueSave}</button>

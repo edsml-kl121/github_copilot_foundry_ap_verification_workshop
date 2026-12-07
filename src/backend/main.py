@@ -1,19 +1,25 @@
 """Offline API for the synthetic Contoso AP workshop."""
 
 import json
+import math
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from src.scripts.verify import verify_invoice
 from src.backend.evidence import CapturedDatabase, enrich_result
+from src.scripts import workshop_api
 
 app = FastAPI()
 DATA = Path(__file__).resolve().parents[2] / "data"
@@ -74,6 +80,89 @@ class ReviewUpdate(BaseModel):
     notes: str = Field(max_length=4000)
 
 
+class DocumentParser(MultiPartParser):
+    spool_max_size = 10 * 1024 * 1024 + 64 * 1024
+
+
+@app.post("/api/documents/extract")
+async def extract_document(request: Request):
+    limit = DocumentParser.spool_max_size
+    chunks = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(status_code=400, detail="ไฟล์ไม่ถูกต้องหรือมีขนาดเกิน 10 MB")
+        chunks.append(chunk)
+
+    async def stream():
+        for chunk in chunks:
+            yield chunk
+
+    try:
+        form = await DocumentParser(request.headers, stream(), max_files=1, max_fields=0).parse()
+    except MultiPartException as exc:
+        raise HTTPException(status_code=400, detail="ข้อมูลไฟล์ไม่ถูกต้อง") from exc
+    try:
+        file = form.get("file")
+        if not isinstance(file, UploadFile):
+            raise HTTPException(status_code=400, detail="กรุณาเลือกไฟล์เอกสาร")
+        return await process_document(file)
+    finally:
+        await form.close()
+
+
+async def process_document(file: UploadFile):
+    suffix = Path(file.filename or "").suffix.lower()
+    signatures = {".pdf": b"%PDF-", ".png": b"\x89PNG\r\n\x1a\n", ".jpg": b"\xff\xd8\xff", ".jpeg": b"\xff\xd8\xff"}
+    if suffix not in signatures:
+        raise HTTPException(status_code=400, detail="รองรับเฉพาะไฟล์ PDF, PNG หรือ JPEG")
+    data = await file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024 or not data.startswith(signatures[suffix]):
+        raise HTTPException(status_code=400, detail="ไฟล์ไม่ถูกต้องหรือมีขนาดเกิน 10 MB")
+    try:
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            path = Path(directory) / f"document{suffix}"
+            path.write_bytes(data)
+            extracted = await run_in_threadpool(workshop_api.extract_invoice, path, method="layout-genai")
+        if (not isinstance(extracted, dict) or not isinstance(extracted.get("lines"), list)
+                or not all(isinstance(line, dict) for line in extracted["lines"])):
+            raise ValueError("Invalid extraction")
+        invoice = {key: extracted.get(key) for key in Invoice.model_fields}
+        invoice["lines"] = [{key: line.get(key) for key in InvoiceLine.model_fields}
+                            for line in extracted["lines"]]
+        for item, numeric in ((invoice, {"subtotal", "vat", "total"}),
+                              *((line, {"line_no", "quantity", "unit_price", "amount"})
+                                for line in invoice["lines"])):
+            for key, value in item.items():
+                if key == "lines" or value is None:
+                    continue
+                if key in numeric:
+                    if type(value) not in (int, float) or not math.isfinite(value):
+                        raise ValueError("Invalid numeric field")
+                elif not isinstance(value, str):
+                    raise ValueError("Invalid text field")
+        raw_provenance = extracted.get("_provenance") or {}
+        if not isinstance(raw_provenance, dict):
+            raw_provenance = {}
+        paths = [key for key in Invoice.model_fields if key != "lines"]
+        paths += [f"lines[{index}].{key}" for index, line in enumerate(invoice["lines"])
+                  if isinstance(line, dict) for key in InvoiceLine.model_fields]
+        provenance = {}
+        for field in paths:
+            source = raw_provenance.get(field)
+            source = source if isinstance(source, dict) else {}
+            page = source.get("page")
+            provenance[field] = {
+                "page": page if suffix == ".pdf" and type(page) is int and page > 0 else None,
+                "text": source.get("text") if isinstance(source.get("text"), str) else None,
+                "position": source.get("position"),
+            }
+        return {"invoice": invoice, "provenance": provenance}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="ไม่สามารถดึงข้อมูลจากเอกสาร กรุณาลองอีกครั้ง") from exc
+
+
 @contextmanager
 def read_only_database():
     conn = sqlite3.connect(":memory:")
@@ -108,6 +197,17 @@ def load_sample(invoice_number: str):
     if invoice is None:
         raise HTTPException(status_code=400, detail="ไม่พบใบแจ้งหนี้ตัวอย่าง")
     return invoice
+
+
+@app.get("/api/samples/{invoice_number}/document")
+def sample_document(invoice_number: str):
+    fixtures = json.loads((DATA / "invoices" / "ground_truth.json").read_text(encoding="utf-8"))
+    filename = next((name for name, invoice in fixtures.items()
+                     if name.endswith(".pdf") and Path(name).name == name
+                     and invoice.get("invoice_number") == invoice_number), None)
+    if not filename or not (DATA / "invoices" / filename).is_file():
+        raise HTTPException(status_code=400, detail="ไม่พบเอกสารตัวอย่าง")
+    return FileResponse(DATA / "invoices" / filename, media_type="application/pdf")
 
 
 @app.post("/api/verify")
