@@ -422,6 +422,15 @@ class ApiTests(unittest.TestCase):
         self.assertRegex(response.json()["detail"], r"[\u0e00-\u0e7f]")
         self.assertEqual(self.client.get("/api/samples/unknown").status_code, 400)
 
+    def test_verification_rejects_empty_invoice_lines(self):
+        invoice = self.client.get("/api/samples/INV-SOS-2026-0415").json()
+        invoice["lines"] = []
+
+        response = self.client.post("/api/verify", json={"invoice": invoice})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertRegex(response.json()["detail"], r"[\u0e00-\u0e7f]")
+
     def test_database_rejects_writes_and_disabling_read_only(self):
         with read_only_database() as conn:
             for statement in ("DELETE FROM invoices", "CREATE TABLE unexpected (id INTEGER)",

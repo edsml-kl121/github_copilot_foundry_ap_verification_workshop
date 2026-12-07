@@ -66,7 +66,7 @@ class Invoice(BaseModel):
     subtotal: float = Field(ge=0, le=MAX_INPUT_NUMBER)
     vat: float = Field(ge=0, le=MAX_INPUT_NUMBER)
     total: float = Field(ge=0, le=MAX_INPUT_NUMBER)
-    lines: list[InvoiceLine]
+    lines: list[InvoiceLine] = Field(min_length=1)
 
 
 class VerifyRequest(BaseModel):
