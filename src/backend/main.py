@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from src.scripts.verify import verify_invoice
+from src.backend.evidence import CapturedDatabase, enrich_result
 
 app = FastAPI()
 DATA = Path(__file__).resolve().parents[2] / "data"
@@ -103,5 +104,16 @@ def load_sample(invoice_number: str):
 
 @app.post("/api/verify")
 def verify(request: VerifyRequest):
+    invoice = request.invoice.model_dump(mode="json")
+    fixtures = json.loads((DATA / "invoices" / "ground_truth.json").read_text(encoding="utf-8"))
+    sample_key = next(
+        (key for key, value in fixtures.items()
+         if key.endswith(".pdf") and Invoice.model_validate(
+             {k: v for k, v in value.items() if k != "_scenario"}
+         ).model_dump(mode="json") == invoice),
+        None,
+    )
     with read_only_database() as conn:
-        return verify_invoice(conn, request.invoice.model_dump(mode="json"))
+        captured = CapturedDatabase(conn)
+        result = verify_invoice(captured, invoice)
+        return enrich_result(result, invoice, sample_key, captured.queries)

@@ -17,4 +17,11 @@ table { border-collapse: collapse; width: 100%; }
 th, td { padding: .5rem; text-align: left; border-bottom: 1px solid #d5deea; }
 .checks { list-style: none; padding: 0; }
 .checks li { border-top: 1px solid #d5deea; padding: .8rem 0; }
+.evidence-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: .75rem; margin: .75rem 0; }
+.evidence-value { background: #f5f8fc; border: 1px solid #d5deea; border-radius: .3rem; padding: .6rem; overflow-wrap: anywhere; }
+.calculation { border-left: .25rem solid #4587b8; padding: .5rem .75rem; margin: .5rem 0; }
+.calculation .evidence-value { margin: .4rem 0; }
+.link-button { background: none; color: #155e9f; text-decoration: underline; padding: 0; margin: .1rem; }
+.query { border-top: 1px solid #d5deea; margin-top: 1rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f8fc; padding: .6rem; }
 .error { color: #9c1c1c; font-weight: 600; }

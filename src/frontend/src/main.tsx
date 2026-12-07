@@ -13,12 +13,32 @@ type Invoice = {
   bank_name: string; bank_account: string; currency: string;
   subtotal: number; vat: number; total: number; lines: Line[];
 };
-type Check = { id: string; section: string; status: string; detail: string };
+type Source = {
+  kind: "sample_json" | "request" | "database" | "rule" | "calculated";
+  filename?: string | null; path?: string; column?: string;
+  row_key?: Record<string, string | number> | null; query_index?: number;
+  query_indexes?: number[]; aggregation?: string;
+};
+type Evidence = {
+  field: string; value: string | number | null; unit: string | null;
+  amount_type?: string | null; record_id?: string | null; source: Source;
+};
+type Calculation = Evidence & { formula: string; threshold?: string | number | null; inputs: Evidence[] };
+type Comparison = { sides: [Evidence, Evidence]; calculations: Calculation[]; item_code?: string | null };
+type Check = {
+  id: string; section: string; status: string; detail: string;
+  policy: { check_id: string; section: string; document: string; page: number | null };
+  comparisons: Comparison[];
+};
+type DatabaseQuery = { sql: string; parameters: (string | number | null)[]; row_count: number;
+  columns: string[]; rows: Record<string, unknown>[] };
 type Result = {
   outcome: keyof typeof t.outcomes;
   approver: string;
   withholding_tax: { rate_pct: number; amount: number; net_payable: number } | null;
   checks: Check[];
+  database_queries: DatabaseQuery[];
+  net_payable_calculation: Calculation | null;
 };
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
@@ -50,6 +70,14 @@ function display(value: string | number | null | undefined) {
   return typeof value === "number" ? value.toLocaleString("th-TH", { maximumFractionDigits: 2 }) : value;
 }
 
+function evidenceValue(item: Evidence) {
+  if (typeof item.value === "number" && item.unit && item.unit !== "%" && item.unit !== "หน่วย") {
+    return item.value.toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  if (item.field === "variance_pct" && typeof item.value === "number" && item.value > 0) return `+${display(item.value)}`;
+  return display(item.value);
+}
+
 function App() {
   const [samples, setSamples] = useState<string[]>([]);
   const [selected, setSelected] = useState("");
@@ -58,6 +86,52 @@ function App() {
   const [loading, setLoading] = useState("");
   const [error, setError] = useState("");
   const [listFailed, setListFailed] = useState(false);
+  const [queriesOpen, setQueriesOpen] = useState(false);
+
+  function jumpQuery(index: number) {
+    setQueriesOpen(true);
+    window.setTimeout(() => document.getElementById(`query-${index}`)?.scrollIntoView(), 0);
+  }
+
+  function sourceView(source: Source) {
+    if (source.kind === "sample_json") return <>{t.sampleSource}: data/invoices/{source.filename} · {source.path}<br />{t.noOcr}</>;
+    if (source.kind === "request") return <>{t.requestSource}: {source.path}<br />{t.noOcr}</>;
+    if (source.kind === "rule") return <>{t.ruleSource}</>;
+    if (source.kind === "calculated") return <>{t.calculated}</>;
+    const indexes = source.query_indexes ?? (source.query_index === undefined ? [] : [source.query_index]);
+    return <>{t.dbSource}<br />{source.column} · {source.aggregation && <>{source.aggregation} ({t.groupSource}) · </>}
+      {source.row_key && JSON.stringify(source.row_key)}{" "}
+      {source.column?.startsWith("invoices.") && <>{t.historySource} · </>}
+      {indexes.map(index => <button className="link-button" type="button" key={index} onClick={() => jumpQuery(index)}>
+        {t.jumpQuery} #{index + 1}
+      </button>)}
+    </>;
+  }
+
+  function evidenceView(item: Evidence, id?: string) {
+    return <div className="evidence-value" id={id}>
+      <strong>{t.field}: {item.field}</strong>
+      <div>{t.value}: {evidenceValue(item)} {item.unit ?? ""}</div>
+      <div>{t.unit}: {item.unit ?? t.unavailable} · {t.amountType}: {
+        item.amount_type ? (t[item.amount_type as "pre_vat" | "incl_vat" | "net"] ?? item.amount_type) : t.unavailable
+      }</div>
+      <div>{t.record}: {item.record_id ?? t.unavailable}</div>
+      <div>{t.source}: {sourceView(item.source)}</div>
+    </div>;
+  }
+
+  function calculationView(item: Calculation, index: number) {
+    return <div className="calculation" key={`${item.field}-${index}`}>
+      <strong>{t.calculated}: {item.field} = {evidenceValue(item)} {item.unit ?? ""}</strong>
+      <div>{t.formula}: {item.formula}</div>
+      {item.threshold != null && <div>{t.threshold}: {item.threshold}{typeof item.threshold === "number" ? "%" : ""}</div>}
+      <div>{t.inputs}:</div>
+      {item.inputs.map((input, i) => <div key={i}>
+        {evidenceView(input)}
+        {"inputs" in input && calculationView(input as Calculation, i)}
+      </div>)}
+    </div>;
+  }
 
   async function loadList() {
     setLoading(t.loading);
@@ -153,12 +227,40 @@ function App() {
         <div><dt>{t.whtAmount}</dt><dd>{display(result.withholding_tax.amount)} {invoice?.currency}</dd></div>
         <div><dt>{t.netPayable}</dt><dd>{display(result.withholding_tax.net_payable)} {invoice?.currency}</dd></div>
       </dl> : <p>{t.unavailable}</p>}
+      {result.net_payable_calculation && <details><summary>{t.netCalculation}</summary>
+        {calculationView(result.net_payable_calculation, 0)}</details>}
       <h3>{t.checks}</h3>
       <ul className="checks">{result.checks.map((check, index) => <li key={`${check.id}-${index}`}>
         <strong>{check.id} · {t.section} {check.section} · {t.status[check.status as keyof typeof t.status] ?? check.status}</strong>
         <p>{t.checkDescriptions[check.id]?.[check.status] ?? t.unknownCheck}</p>
+        <p>{t.policy}: {check.policy.check_id} · {t.section} {check.policy.section} · {check.policy.document}<br />
+          {t.noPolicyPage} · {t.ruleSource}</p>
+        <h4>{t.evidence}</h4>
+        {check.comparisons.map((comparison, comparisonIndex) => <div key={comparisonIndex}>
+          {comparison.item_code && <strong>{t.itemCode}: {comparison.item_code}</strong>}
+          <div className="evidence-grid">{comparison.sides.map((side, sideIndex) => {
+            const id = `evidence-${index}-${comparisonIndex}-${sideIndex}`;
+            return <div key={sideIndex}>
+              <strong>{sideIndex === 0 ? t.sideInvoice : t.sideReference}</strong>{" "}
+              <a href={`#${id}`}>{t.jumpEvidence}</a>
+              {evidenceView(side, id)}
+            </div>;
+          })}</div>
+          {comparison.calculations.map(calculationView)}
+        </div>)}
         <details><summary>{t.original}</summary><p>{check.detail}</p></details>
       </li>)}</ul>
+      <details open={queriesOpen} onToggle={(event) => setQueriesOpen(event.currentTarget.open)}>
+        <summary>{t.queries}</summary>
+        <p>{t.dbSource} · {t.readOnly}</p>
+        {result.database_queries.map((query, index) => <article className="query" id={`query-${index}`} key={index}>
+          <h4>#{index + 1}</h4>
+          <pre>{query.sql}</pre>
+          <p>{t.parameters}: <code>{JSON.stringify(query.parameters)}</code></p>
+          <p>{t.rowCount}: {query.row_count} · {t.columns}: {query.columns.join(", ")}</p>
+          {query.row_count ? <><strong>{t.rows}</strong><pre>{JSON.stringify(query.rows, null, 2)}</pre></> : <p>{t.noRows}</p>}
+        </article>)}
+      </details>
     </section>}
   </main>;
 }

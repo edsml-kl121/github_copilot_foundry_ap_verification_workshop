@@ -37,6 +37,8 @@ Only the workshop rules determine invoice outcomes. The exercises do not approve
 
 The local app loads synthetic JSON examples (it does not read their PDFs) and checks them against an in-memory, read-only copy of the workshop database. The outcomes and thresholds are examples, not confirmed client rules. It does not approve or make payments.
 
+Verification cards show the compared fields, source paths or database query links, rule sections and calculation inputs. JSON provenance is shown only when the submitted invoice matches a workshop fixture; a PDF-named JSON key is not OCR or page evidence. Policy page numbers are not claimed. The query panel displays the actual parameterized reads and returned rows in execution order, including empty and fallback searches. The synthetic SQLite database is not a live ERP.
+
 With the Python dependencies installed in an existing environment (using `uv pip install --python <existing-python> -r requirements.txt`), run from the repository root:
 
 ```sh
