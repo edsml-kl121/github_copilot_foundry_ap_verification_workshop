@@ -47,8 +47,22 @@ type QueueItem = {
 };
 type QueueList = { database: string; items: QueueItem[] };
 type QueueResponse = { database: string; item: QueueItem };
+
 type Provenance = Record<string, { page: number | null; text: string | null; position: string[] | null }>;
 type DocumentView = { name: string; url: string; image: boolean; sample: boolean };
+
+type FourRecord = Record<string, string | number | null>;
+type FourDocument = { data: FourRecord; source: { filename: string; path: string; ocr: boolean } };
+type FourSource = {
+  pre_payment: {
+    po: { data: FourRecord; lines: FourRecord[]; pre_vat_total: number; query_indexes: number[]; formula: string };
+    invoice: FourDocument; tax_invoice: FourDocument;
+  };
+  post_payment: { payment: FourRecord; bank_statement: FourRecord;
+    difference: { value: number; currency: string; formula: string }; query_index: number };
+  database_queries: DatabaseQuery[];
+};
+
 
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   let response: Response;
@@ -99,6 +113,106 @@ function evidenceValue(item: Evidence) {
   }
   if (item.field === "variance_pct" && typeof item.value === "number" && item.value > 0) return `+${display(item.value)}`;
   return display(item.value);
+}
+
+function FourSourceComparison() {
+  const [data, setData] = useState<FourSource | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function load() {
+    setLoading(true); setError("");
+    try { setData(await request<FourSource>("/api/four-source/INV-BEL-7702")); }
+    catch (e) { setError(e instanceof Error ? e.message : t.error); }
+    finally { setLoading(false); }
+  }
+
+  function amount(value: string | number | null | undefined) {
+    return typeof value === "number" ? `${value.toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} THB` : display(value);
+  }
+  function field(label: string, value: string | number | null | undefined, source: string, monetary = false) {
+    return <div key={label}><dt>{label}</dt><dd>{monetary ? amount(value) : display(value)}
+      <br /><small>{t.source}: {source}</small></dd></div>;
+  }
+  function documentView(title: string, doc: FourDocument) {
+    const source = (key: string) => `${doc.source.filename} · ${doc.source.path}.${key}`;
+    return <article className="evidence-value"><h4>{title}</h4>
+      <p>{t.noOcr}</p>
+      <dl>
+        {field(t.invoiceNumber, doc.data.invoice_number, source("invoice_number"))}
+        {title === t.fourTaxInvoice && field(t.fourTaxNumber, doc.data.tax_invoice_number, source("tax_invoice_number"))}
+        {field(t.poNumber, doc.data.po_number, source("po_number"))}
+        {field(t.fourDocumentDate, doc.data.document_date, source("document_date"))}
+        {field(t.fourBuyerName, doc.data.buyer_name, source("buyer_name"))}
+        {field(t.buyerTaxId, doc.data.buyer_tax_id, source("buyer_tax_id"))}
+        {field(t.vendorName, doc.data.vendor_name, source("vendor_name"))}
+        {field(t.vendorTaxId, doc.data.vendor_tax_id, source("vendor_tax_id"))}
+        {field(t.subtotal, doc.data.subtotal, source("subtotal"), true)}
+        {field(t.vat, doc.data.vat, source("vat"), true)}
+        {field(t.fourGross, doc.data.total, source("total"), true)}
+        {field(t.currency, doc.data.currency, source("currency"))}
+      </dl>
+    </article>;
+  }
+
+  return <section>
+    <h2>{t.fourTitle}</h2><p>{t.fourNotice}</p><p>{t.fourNeutral}</p>
+    <button type="button" disabled={loading} onClick={() => void load()}>{t.fourLoad}</button>
+    {loading && <p role="status">{t.fourLoading}</p>}
+    {error && <p role="alert" className="error">{error}</p>}
+    {data && <>
+      <h3>{t.fourPre}</h3>
+      <div className="evidence-grid">
+        <article className="evidence-value"><h4>{t.fourPo}</h4>
+          <dl>
+            {field(t.poNumber, data.pre_payment.po.data.po_number, "purchase_orders.po_number · SQL #1")}
+            {field(t.fourPoDate, data.pre_payment.po.data.po_date, "purchase_orders.po_date · SQL #1")}
+            {field(t.fourBuyerName, data.pre_payment.po.data.buyer_name, t.unavailable)}
+            {field(t.buyerTaxId, data.pre_payment.po.data.buyer_tax_id, t.unavailable)}
+            {field(t.vendorName, data.pre_payment.po.data.vendor_name, "vendors.vendor_name · SQL #1")}
+            {field(t.vendorTaxId, data.pre_payment.po.data.vendor_tax_id, "vendors.tax_id · SQL #1")}
+            {field(t.fourPreVatTotal, data.pre_payment.po.pre_vat_total, `${data.pre_payment.po.formula} · SQL #2`, true)}
+            {field(t.vat, null, t.unavailable)}
+            {field(t.fourGross, null, t.unavailable)}
+            {field(t.currency, data.pre_payment.po.data.currency, "purchase_orders.currency · SQL #1")}
+          </dl>
+          <details><summary>{t.fourPoLines}</summary><pre>{JSON.stringify(data.pre_payment.po.lines, null, 2)}</pre></details>
+        </article>
+        {documentView(t.fourInvoice, data.pre_payment.invoice)}
+        {documentView(t.fourTaxInvoice, data.pre_payment.tax_invoice)}
+      </div>
+      <h3>{t.fourPost}</h3>
+      <div className="evidence-grid">
+        <article className="evidence-value"><h4>{t.fourPayment}</h4><dl>
+          {field(t.fourPaymentId, data.post_payment.payment.payment_id, "payments.payment_id · SQL #3")}
+          {field(t.fourInvoiceId, data.post_payment.payment.invoice_id, "invoices.invoice_id · SQL #3")}
+          {field(t.invoiceNumber, data.post_payment.payment.invoice_number, "invoices.invoice_number · SQL #3")}
+          {field(t.invoiceDate, data.post_payment.payment.invoice_date, "invoices.invoice_date · SQL #3")}
+          {field(t.dueDate, data.post_payment.payment.due_date, "invoices.due_date · SQL #3")}
+          {field(t.fourPaymentDate, data.post_payment.payment.payment_date, "payments.payment_date · SQL #3")}
+          {field(t.fourGross, data.post_payment.payment.gross_amount, "payments.gross_amount · SQL #3", true)}
+          {field(t.whtAmount, data.post_payment.payment.wht_amount, "payments.wht_amount · SQL #3", true)}
+          {field(t.netPayable, data.post_payment.payment.net_paid, "payments.net_paid · SQL #3", true)}
+        </dl></article>
+        <article className="evidence-value"><h4>{t.fourBank}</h4><dl>
+          {field(t.fourStatementId, data.post_payment.bank_statement.statement_entry_id, "bank_statement_entries.statement_entry_id · SQL #3")}
+          {field(t.fourReference, data.post_payment.bank_statement.payment_reference, "bank_statement_entries.payment_reference · SQL #3")}
+          {field(t.fourTransactionDate, data.post_payment.bank_statement.transaction_date, "bank_statement_entries.transaction_date · SQL #3")}
+          {field(t.fourDebit, data.post_payment.bank_statement.debit_amount, "bank_statement_entries.debit_amount · SQL #3", true)}
+        </dl></article>
+      </div>
+      <p><strong>{t.fourDifference}: {amount(data.post_payment.difference.value)}</strong><br />
+        {t.formula}: {data.post_payment.difference.formula} · SQL #{data.post_payment.query_index + 1}</p>
+      <details><summary>{t.fourQueries}</summary><p>{t.dbSource}</p>
+        {data.database_queries.map((query, index) => <article className="query" key={index}>
+          <h4>SQL #{index + 1}</h4><pre>{query.sql}</pre>
+          <p>{t.parameters}: <code>{JSON.stringify(query.parameters)}</code></p>
+          <p>{t.rowCount}: {query.row_count} · {t.columns}: {query.columns.join(", ")}</p>
+          <pre>{JSON.stringify(query.rows, null, 2)}</pre>
+        </article>)}
+      </details>
+    </>}
+  </section>;
 }
 
 function ReviewQueue({ refresh }: { refresh: number }) {
@@ -446,6 +560,7 @@ function App() {
       <section><h2>{t.beforeTitle}</h2><p>{t.before}</p></section>
       <section><h2>{t.afterTitle}</h2><p>{t.after}</p></section>
     </div>
+    <FourSourceComparison />
     <ReviewQueue refresh={queueRefresh} />
     <section>
       <h2>{t.uploadTitle}</h2>

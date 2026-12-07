@@ -16,6 +16,7 @@ class ApiTests(unittest.TestCase):
     def setUp(self):
         self.client = TestClient(app)
 
+
     def test_upload_extracts_invoice_and_reports_provenance_without_azure(self):
         invoice = self.client.get("/api/samples/INV-TTS-2026-118").json()
         extracted = {**invoice, "_method": "layout-genai",
@@ -117,6 +118,69 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.content.startswith(b"%PDF-"))
         self.assertEqual(self.client.get("/api/samples/unknown/document").status_code, 400)
+
+    def test_retrospective_four_source_comparison(self):
+        response = self.client.get("/api/four-source/INV-BEL-7702")
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        pre = result["pre_payment"]
+        self.assertEqual(pre["invoice"]["data"]["total"], 43656)
+        self.assertEqual(pre["tax_invoice"]["data"]["tax_invoice_number"], "TAX-BEL-7702")
+        self.assertEqual(pre["invoice"]["source"]["filename"], "data/four_source/invoice-INV-BEL-7702.json")
+        self.assertEqual(pre["tax_invoice"]["source"]["filename"], "data/four_source/tax-invoice-INV-BEL-7702.json")
+        self.assertFalse(pre["invoice"]["source"]["ocr"])
+        self.assertEqual(pre["po"]["data"]["po_number"], "PO-2026-0092")
+        self.assertIsNone(pre["po"]["data"]["buyer_name"])
+        self.assertEqual(pre["po"]["pre_vat_total"], 40800)
+        self.assertEqual(len(pre["po"]["lines"]), 2)
+        self.assertEqual(pre["po"]["data"]["po_date"], "2026-09-10")
+        self.assertEqual(pre["invoice"]["data"]["document_date"], "2026-09-20")
+        self.assertEqual(pre["tax_invoice"]["data"]["total"], 43656)
+        self.assertEqual(pre["invoice"]["data"]["buyer_name"], pre["tax_invoice"]["data"]["buyer_name"])
+        self.assertEqual(pre["invoice"]["data"]["vendor_tax_id"], pre["po"]["data"]["vendor_tax_id"])
+        post = result["post_payment"]
+        self.assertEqual(post["payment"]["payment_id"], 4)
+        self.assertEqual(post["payment"]["invoice_id"], 4)
+        self.assertEqual(post["payment"]["net_paid"], 43248)
+        self.assertEqual(post["bank_statement"]["statement_entry_id"], "BST-004")
+        self.assertEqual(post["bank_statement"]["payment_reference"], "INV-BEL-7702")
+        self.assertEqual(post["bank_statement"]["debit_amount"], 42800)
+        self.assertEqual(post["payment"]["payment_date"], "2026-10-20")
+        self.assertEqual(post["bank_statement"]["transaction_date"], "2026-10-20")
+        self.assertEqual(post["difference"]["value"], 448)
+        query = result["database_queries"][post["query_index"]]
+        self.assertIn("payments", query["sql"])
+        self.assertIn("bank_statement_entries", query["sql"])
+        self.assertEqual(query["parameters"], ["INV-BEL-7702"])
+        self.assertEqual(query["rows"][0]["net_paid"], 43248)
+        with read_only_database() as conn:
+            for captured in result["database_queries"]:
+                rows = conn.execute(captured["sql"], captured["parameters"]).fetchall()
+                self.assertEqual([dict(row) for row in rows], captured["rows"])
+        self.assertNotIn("outcome", result)
+        self.assertNotIn("checks", result)
+
+    def test_paid_example_cannot_be_submitted_for_verification_or_queue(self):
+        invoice = self.client.get("/api/samples/INV-SOS-2026-0415").json()
+        invoice["invoice_number"] = " inv-bel-7702 "
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
+            app.state.queue_db_path = Path(directory) / "queue.sqlite3"
+            self.addCleanup(lambda: delattr(app.state, "queue_db_path"))
+            for path in ("/api/verify", "/api/review-queue"):
+                with self.subTest(path=path):
+                    response = self.client.post(path, json={"invoice": invoice})
+                    self.assertEqual(response.status_code, 400)
+                    self.assertRegex(response.json()["detail"], r"[\u0e00-\u0e7f]")
+                    self.assertIn("INV-BEL-7702", response.json()["detail"])
+            self.assertFalse(app.state.queue_db_path.exists())
+
+    def test_comparison_does_not_change_verification(self):
+        invoice = self.client.get("/api/samples/INV-TTS-2026-118").json()
+        before = self.client.post("/api/verify", json={"invoice": invoice}).json()
+        self.client.get("/api/four-source/INV-BEL-7702")
+        after = self.client.post("/api/verify", json={"invoice": invoice}).json()
+        self.assertEqual(before, after)
+
 
     def test_queue_saves_verified_invoice_and_lists_it(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory:
