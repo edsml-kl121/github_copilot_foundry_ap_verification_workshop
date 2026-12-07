@@ -4,6 +4,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -74,6 +75,11 @@ class ReviewUpdate(BaseModel):
     notes: str = Field(max_length=4000)
 
 
+def reject_paid_example(invoice: Invoice):
+    if invoice.invoice_number.strip().upper() == "INV-BEL-7702":
+        raise HTTPException(status_code=400, detail="INV-BEL-7702 เป็นตัวอย่างที่จ่ายแล้ว ไม่สามารถส่งตรวจเป็นใบแจ้งหนี้ใหม่ได้")
+
+
 @contextmanager
 def read_only_database():
     conn = sqlite3.connect(":memory:")
@@ -110,8 +116,70 @@ def load_sample(invoice_number: str):
     return invoice
 
 
+@app.get("/api/four-source/INV-BEL-7702")
+def four_source_comparison():
+    number = "INV-BEL-7702"
+
+    def document(kind):
+        filename = f"data/four_source/{kind}-{number}.json"
+        data = json.loads((DATA.parent / filename).read_text(encoding="utf-8"))
+        return {"data": data, "source": {"filename": filename, "path": "$", "ocr": False}}
+
+    invoice = document("invoice")
+    tax_invoice = document("tax-invoice")
+    with read_only_database() as conn:
+        db = CapturedDatabase(conn)
+        po = db.execute(
+            """SELECT p.*, v.vendor_name, v.tax_id AS vendor_tax_id
+               FROM purchase_orders p JOIN vendors v ON v.vendor_id = p.vendor_id
+               WHERE p.po_number = ?""",
+            (invoice["data"]["po_number"],),
+        ).fetchone()
+        lines = db.execute(
+            "SELECT * FROM po_lines WHERE po_number = ? ORDER BY line_no",
+            (invoice["data"]["po_number"],),
+        ).fetchall()
+        matching = db.execute(
+            """SELECT i.invoice_id, i.invoice_number, i.invoice_date, i.due_date,
+                      i.po_number, i.status, p.payment_id, p.payment_date,
+                      p.gross_amount, p.wht_amount, p.net_paid, p.method,
+                      b.statement_entry_id, b.transaction_date, b.payment_reference,
+                      b.debit_amount, b.currency, b.description
+               FROM invoices i JOIN payments p ON p.invoice_id = i.invoice_id
+               JOIN bank_statement_entries b ON b.payment_reference = i.invoice_number
+               WHERE i.invoice_number = ?""",
+            (number,),
+        ).fetchone()
+        if po is None or matching is None:
+            raise HTTPException(status_code=500, detail="ไม่พบข้อมูลตัวอย่างสำหรับเปรียบเทียบ")
+        po_data = dict(po)
+        po_data.update(buyer_name=None, buyer_tax_id=None)
+        pre_vat = sum(Decimal(str(row["quantity"])) * Decimal(str(row["unit_price"])) for row in lines)
+        payment_fields = ("invoice_id", "invoice_number", "invoice_date", "due_date", "po_number", "status",
+                          "payment_id", "payment_date", "gross_amount", "wht_amount", "net_paid", "method")
+        bank_fields = ("statement_entry_id", "transaction_date", "payment_reference", "debit_amount", "currency", "description")
+        difference = Decimal(str(matching["net_paid"])) - Decimal(str(matching["debit_amount"]))
+        return {
+            "pre_payment": {
+                "po": {"data": po_data, "lines": [dict(row) for row in lines],
+                       "pre_vat_total": float(pre_vat), "query_indexes": [0, 1],
+                       "formula": "SUM(po_lines.quantity * po_lines.unit_price)"},
+                "invoice": invoice, "tax_invoice": tax_invoice,
+            },
+            "post_payment": {
+                "payment": {field: matching[field] for field in payment_fields},
+                "bank_statement": {field: matching[field] for field in bank_fields},
+                "difference": {"value": float(difference), "currency": matching["currency"],
+                               "formula": "payments.net_paid - bank_statement_entries.debit_amount"},
+                "query_index": 2,
+            },
+            "database_queries": db.queries,
+        }
+
+
 @app.post("/api/verify")
 def verify(request: VerifyRequest):
+    reject_paid_example(request.invoice)
     invoice = request.invoice.model_dump(mode="json")
     fixtures = json.loads((DATA / "invoices" / "ground_truth.json").read_text(encoding="utf-8"))
     sample_key = next(
@@ -167,6 +235,7 @@ def queue_item(row):
 
 @app.post("/api/review-queue")
 def create_review_item(request: VerifyRequest):
+    reject_paid_example(request.invoice)
     invoice = request.invoice.model_dump(mode="json")
     with read_only_database() as conn:
         verification = verify_invoice(conn, invoice)

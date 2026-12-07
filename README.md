@@ -39,6 +39,8 @@ The local app loads synthetic JSON examples (it does not read their PDFs) and ch
 
 Verification cards show the compared fields, source paths or database query links, rule sections and calculation inputs. JSON provenance is shown only when the submitted invoice matches a workshop fixture; a PDF-named JSON key is not OCR or page evidence. Policy page numbers are not claimed. The query panel displays the actual parameterized reads and returned rows in execution order, including empty and fallback searches. The synthetic SQLite database is not a live ERP.
 
+The dedicated `INV-BEL-7702` view (`GET /api/four-source/INV-BEL-7702`) shows a retrospective example: PO and document JSON before payment, then recorded payment and synthetic SQL bank statement data after payment. It shows the executed queries and parameters, not bank-statement OCR or confirmed client reconciliation rules. The different date and amount types are presented for human review, not classified as errors. This paid example cannot be submitted as a new verification or queue item and does not affect verification outcomes.
+
 With the Python dependencies installed in an existing environment (using `uv pip install --python <existing-python> -r requirements.txt`), run from the repository root:
 
 ```sh
