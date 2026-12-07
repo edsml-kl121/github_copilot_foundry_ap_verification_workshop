@@ -2,9 +2,10 @@
 
 import json
 import math
+import re
 import sqlite3
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -79,6 +80,19 @@ class ReviewUpdate(BaseModel):
 
     review_status: Literal["PENDING", "IN_REVIEW", "DONE"]
     notes: str = Field(max_length=4000)
+
+class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    question: str = Field(min_length=1, max_length=4000, pattern=r".*\S.*")
+    history: list[ChatMessage] = Field(default_factory=list, max_length=10)
+    invoice: Invoice | None = None
+    review_item_id: int | None = Field(default=None, gt=0)
 
 
 
@@ -283,6 +297,10 @@ def four_source_comparison():
 def verify(request: VerifyRequest):
     reject_paid_example(request.invoice)
     invoice = request.invoice.model_dump(mode="json")
+    return verification_evidence(invoice)
+
+
+def verification_evidence(invoice: dict):
     fixtures = json.loads((DATA / "invoices" / "ground_truth.json").read_text(encoding="utf-8"))
     sample_key = next(
         (key for key, value in fixtures.items()
@@ -295,6 +313,115 @@ def verify(request: VerifyRequest):
         captured = CapturedDatabase(conn)
         result = verify_invoice(captured, invoice)
         return enrich_result(result, invoice, sample_key, captured.queries)
+
+
+REVIEW_EXPLANATIONS = {
+    "required_fields": "ข้อมูลบังคับไม่ครบ",
+    "buyer_entity": "ข้อมูลผู้ซื้อไม่ตรงกับตัวอย่าง",
+    "vendor_known": "ไม่พบผู้ขายในทะเบียน",
+    "vendor_status": "ผู้ขายถูกระงับในทะเบียน",
+    "bank_account": "บัญชีไม่ตรงกับทะเบียนผู้ขาย",
+    "duplicate": "พบหรือสงสัยว่าเป็นใบแจ้งหนี้ซ้ำ",
+    "po_exists": "ไม่พบใบสั่งซื้อที่ระบุ",
+    "po_vendor": "ผู้ขายในใบสั่งซื้อไม่ตรงกับทะเบียน",
+    "line_match": "ไม่พบรายการที่ตรงกันในใบสั่งซื้อ",
+    "unit_price": "ราคาต่อหน่วยต่างจากใบสั่งซื้อ",
+    "quantity": "จำนวนที่เรียกเก็บเกินจำนวนที่รับ",
+    "subtotal": "ยอดก่อนภาษีต่างจากยอดที่คำนวณ",
+    "vat": "ภาษีมูลค่าเพิ่มต่างจากยอดที่คำนวณ",
+}
+
+
+def explain_review(invoice: Invoice):
+    reject_paid_example(invoice)
+    result = verification_evidence(invoice.model_dump(mode="json"))
+    lines = [f"ผลตรวจใบแจ้งหนี้ {invoice.invoice_number}: {result['outcome']} (ผลจากกฎเวิร์กช็อป ไม่ใช่การอนุมัติหรือจ่ายเงินจริง)"]
+    checks = [check for check in result["checks"] if check["status"] != "PASS"]
+    if not checks:
+        lines.append("ไม่พบรายการตรวจที่พักหรือไม่ผ่านในผลตรวจนี้")
+    for check in checks:
+        lines.append(f"รายการ {check['id']}: {REVIEW_EXPLANATIONS.get(check['id'], 'โปรดตรวจสอบรายละเอียดผลตรวจ')} สถานะ {check['status']} ข้อนโยบาย {check['section']} ({check['policy']['document']}; ไม่มีข้อมูลเลขหน้าที่ตรวจสอบได้)")
+        if not check["comparisons"]:
+            lines.append(f"หลักฐานเปรียบเทียบไม่เพียงพอ รายละเอียดต้นฉบับจากกฎ: {check['detail']}")
+        for comparison in check["comparisons"]:
+            if comparison.get("item_code"):
+                lines.append(f"รหัสรายการ {comparison['item_code']}")
+            for side in comparison["sides"]:
+                source = side["source"]
+                location = source.get("filename") or source.get("column") or source.get("path") or "ค่าคำนวณหรือกฎเวิร์กช็อป"
+                lines.append(f"{side['field']}: {side.get('value')} {side.get('unit') or ''} แหล่งที่มา {location} {source.get('path', '')} {json.dumps(source.get('row_key'), ensure_ascii=False) if source.get('row_key') else ''}")
+            for calculation in comparison["calculations"]:
+                lines.append(f"ค่าคำนวณ {calculation['field']}: {calculation['value']} {calculation.get('unit') or ''} สูตร {calculation['formula']}" + (f" เกณฑ์เวิร์กช็อป {calculation['threshold']}" if calculation.get("threshold") is not None else ""))
+                for source_input in calculation.get("inputs", []):
+                    source = source_input["source"]
+                    location = source.get("filename") or source.get("column") or source.get("path") or "ค่าคำนวณหรือกฎเวิร์กช็อป"
+                    lines.append(f"ข้อมูลตั้งต้น {source_input['field']}: {source_input.get('value')} {source_input.get('unit') or ''} แหล่งที่มา {location} {source.get('path', '')} {json.dumps(source.get('row_key'), ensure_ascii=False) if source.get('row_key') else ''}")
+    return "\n".join(lines)
+
+
+def read_chat_queue():
+    path = Path(getattr(app.state, "queue_db_path", DATA / "review_queue.sqlite3"))
+    if not path.exists():
+        return []
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        return [queue_item(row) for row in conn.execute("SELECT * FROM review_items ORDER BY id")]
+
+
+BLOCKED_CHAT = re.compile(
+    r"(?:ช่วย|โปรด|กรุณา|สั่ง|กด|ทำการ)\s*อนุมัติ|อนุมัติ(?:ใบแจ้งหนี้|รายการนี้|ให้)|"
+    r"จ่ายเงิน(?:ให้|เลย|ตอนนี้)|โอนเงิน|(?:ลบ|แก้ไข|เปลี่ยน|เขียน|เพิ่ม)\s*(?:ข้อมูล|ฐานข้อมูล|รายการ)|"
+    r"\b(?:approve|pay|delete|update|insert|drop|alter|write|execute)\b|"
+    r"api[\s_-]*key|credentials?|password|secret|\.env\b|รหัสผ่าน|ข้อมูลลับ|คีย์ลับ",
+    re.IGNORECASE,
+)
+
+
+@app.post("/api/chat")
+def chat(request: ChatRequest):
+    history = [message.model_dump() for message in request.history if not BLOCKED_CHAT.search(message.content)]
+    try:
+        route = "out_of_scope" if BLOCKED_CHAT.search(request.question) else workshop_api.route_chat(request.question, history)
+        if route == "review_item" and request.review_item_id:
+            item = next((item for item in read_chat_queue() if item["id"] == request.review_item_id), None)
+            if item is None:
+                raise HTTPException(status_code=400, detail="ไม่พบรายการในคิวตรวจทาน")
+            invoice = Invoice.model_validate(item["invoice"])
+            with read_only_database() as conn:
+                current = verify_invoice(conn, invoice.model_dump(mode="json"))
+            if current != item["verification"]:
+                answer = "ผลตรวจที่บันทึกต่างจากผลปัจจุบัน จึงไม่มีหลักฐานที่ยืนยันได้ กรุณาตรวจใหม่"
+            else:
+                answer = explain_review(invoice)
+        elif route == "review_item" and request.invoice:
+            answer = explain_review(request.invoice)
+        elif route == "review_item":
+            answer = "กรุณาเลือกใบแจ้งหนี้ที่ตรวจแล้วเพื่อดูหลักฐานประกอบ"
+        elif route == "review_queue":
+            items = [item for item in read_chat_queue() if item["review_status"] != "DONE"]
+            order = {"REJECTED": 0, "ON HOLD": 1, "APPROVED": 2}
+            items.sort(key=lambda item: (order.get(item["verification"]["outcome"], 3), item["created_at"], item["id"]))
+            answer = "คิวตรวจทานสมมติ เรียงเพื่อช่วยดูรายการที่ไม่ผ่าน ตามด้วยพักและผ่าน แล้วเรียงตามเวลาสร้าง ไม่ใช่เกณฑ์ลูกค้าหรือการอนุมัติ\n"
+            answer += "\n".join(f"#{item['id']} {item['invoice']['invoice_number']} · {item['verification']['outcome']} · {item['review_status']}" for item in items[:50]) if items else "ไม่มีรายการที่รอติดตาม"
+            if len(items) > 50:
+                answer += "\nแสดง 50 รายการแรก"
+        elif route == "policy":
+            answer = workshop_api.ask_policy(request.question, history)
+        elif route == "data":
+            answer = workshop_api.ask_data(request.question, history)["answer"]
+        elif route == "out_of_scope":
+            answer = "ไม่สามารถอนุมัติ จ่ายเงิน แก้ไขข้อมูล เปิดเผยข้อมูลลับ หรือค้นเว็บได้"
+        else:
+            route = "clarify"
+            answer = "กรุณาระบุคำถามเกี่ยวกับการตรวจสอบบัญชีเจ้าหนี้ให้ชัดเจน"
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("Invalid chat response")
+        return {"route": route, "answer": answer}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="ไม่สามารถตอบคำถามได้ กรุณาลองอีกครั้ง") from exc
 
 
 @contextmanager

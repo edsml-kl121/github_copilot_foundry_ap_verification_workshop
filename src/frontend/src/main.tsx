@@ -215,7 +215,7 @@ function FourSourceComparison() {
   </section>;
 }
 
-function ReviewQueue({ refresh }: { refresh: number }) {
+function ReviewQueue({ refresh, onSelect }: { refresh: number; onSelect: (item: QueueItem) => void }) {
   const [items, setItems] = useState<QueueItem[]>([]);
   const [active, setActive] = useState<QueueItem | null>(null);
   const [reviewStatus, setReviewStatus] = useState<ReviewStatus>("PENDING");
@@ -243,7 +243,7 @@ function ReviewQueue({ refresh }: { refresh: number }) {
     setLoading(t.queueLoading); setError(""); setMessage("");
     try {
       const item = (await request<QueueResponse>(`/api/review-queue/${id}`)).item;
-      setActive(item); setReviewStatus(item.review_status); setNotes(item.notes);
+      setActive(item); onSelect(item); setReviewStatus(item.review_status); setNotes(item.notes);
     } catch (e) {
       setError(e instanceof Error ? e.message : t.error);
     } finally { setLoading(""); }
@@ -347,6 +347,61 @@ function ReviewQueue({ refresh }: { refresh: number }) {
   </section>;
 }
 
+type ChatMessage = { role: "user" | "assistant"; content: string };
+
+function Chat({ invoice, queueItem }: { invoice: Invoice | null; queueItem: QueueItem | null }) {
+  const [context, setContext] = useState("none");
+  const [question, setQuestion] = useState("");
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+  const selectedContext = context === "invoice" && invoice ? "invoice" :
+    context === "queue" && queueItem ? "queue" : "none";
+
+  async function send() {
+    const text = question.trim();
+    if (!text || loading) return;
+    setLoading(true); setError("");
+    try {
+      const body = {
+        question: text,
+        history: messages.slice(-10).map((message) => ({ ...message, content: message.content.slice(0, 4000) })),
+        ...(selectedContext === "invoice" ? { invoice } : {}),
+        ...(selectedContext === "queue" ? { review_item_id: queueItem?.id } : {}),
+      };
+      const response = await request<{ route: string; answer: string }>("/api/chat", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      setMessages((current) => [...current, { role: "user", content: text }, { role: "assistant", content: response.answer }]);
+      setQuestion("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : t.error);
+    } finally { setLoading(false); }
+  }
+
+  return <section>
+    <h2>{t.chatTitle}</h2><p>{t.chatNotice}</p>
+    <label htmlFor="chat-context">{t.chatContext}</label>
+    <select id="chat-context" value={selectedContext} disabled={loading} onChange={(event) => setContext(event.target.value)}>
+      <option value="none">{t.chatNoContext}</option>
+      {invoice && <option value="invoice">{t.chatCurrent}: {invoice.invoice_number}</option>}
+      {queueItem && <option value="queue">{t.chatQueueItem}: #{queueItem.id} {queueItem.invoice.invoice_number}</option>}
+    </select>
+    <div aria-live="polite">{messages.map((message, index) => <div className="chat-message" key={index}>
+      <strong>{message.role === "user" ? t.chatUser : t.chatAssistant}</strong>
+      <p>{message.content}</p>
+    </div>)}</div>
+    <form onSubmit={(event) => { event.preventDefault(); void send(); }}>
+      <label htmlFor="chat-question">{t.chatQuestion}</label>
+      <textarea id="chat-question" maxLength={4000} value={question} disabled={loading}
+        onChange={(event) => setQuestion(event.target.value)} />
+      <button type="submit" disabled={loading || !question.trim()}>{t.chatSend}</button>
+    </form>
+    {loading && <p role="status">{t.chatLoading}</p>}
+    {error && <p role="alert" className="error">{error}</p>}
+  </section>;
+}
+
 function App() {
   const [samples, setSamples] = useState<string[]>([]);
   const [selected, setSelected] = useState("");
@@ -363,6 +418,7 @@ function App() {
   const [viewerPage, setViewerPage] = useState<number | null>(null);
   const [stale, setStale] = useState(false);
   const [lineStructureChanged, setLineStructureChanged] = useState(false);
+  const [chatQueueItem, setChatQueueItem] = useState<QueueItem | null>(null);
 
   useEffect(() => () => {
     if (documentView?.url.startsWith("blob:")) URL.revokeObjectURL(documentView.url);
@@ -561,7 +617,8 @@ function App() {
       <section><h2>{t.afterTitle}</h2><p>{t.after}</p></section>
     </div>
     <FourSourceComparison />
-    <ReviewQueue refresh={queueRefresh} />
+    <ReviewQueue refresh={queueRefresh} onSelect={setChatQueueItem} />
+    <Chat invoice={result && !stale ? invoice : null} queueItem={chatQueueItem} />
     <section>
       <h2>{t.uploadTitle}</h2>
       <label htmlFor="document-file">{t.uploadLabel}</label>

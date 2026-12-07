@@ -33,3 +33,5 @@ th, td { padding: .5rem; text-align: left; border-bottom: 1px solid #d5deea; }
 .query { border-top: 1px solid #d5deea; margin-top: 1rem; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f8fc; padding: .6rem; }
 .error { color: #9c1c1c; font-weight: 600; }
+.chat-message { border-top: 1px solid #d5deea; padding: .5rem 0; overflow-wrap: anywhere; }
+.chat-message p { white-space: pre-wrap; }
