@@ -1,6 +1,6 @@
 # Contoso AP Verify
 
-Workshop app that checks Thai supplier invoices. Requirements: `data/requirements.txt`. `data/meeting_transcript.txt` is fictional discovery dialogue, not a record of the real meeting.
+Workshop app that checks Thai supplier invoices. Requirements: `data/requirements.md`. `data/meeting_transcript.md` is fictional discovery dialogue, not a record of the real meeting.
 
 - Review PO, Invoice and Tax Invoice before payment; compare recorded payments with Bank Statements after payment. Exact client fields, rules and integrations are not confirmed.
 - Contoso documents, database, policy and outcomes are synthetic workshop fixtures. Never present their thresholds or behavior as client requirements.

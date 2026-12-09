@@ -2,13 +2,31 @@
 
 **Time: 30 minutes.** This includes Codespaces, environment setup and offline verification. GitHub, Copilot and Foundry accounts must already be provisioned.
 
-## Open the workspace
+## Fork and open the workspace
 
-On GitHub, choose **Code > Codespaces > Create codespace on main**.
+1. Open the [workshop repository](https://github.com/edsml-kl121/github_copilot_foundry_ap_verification_workshop), choose **Fork > Create a new fork**, and create it under your GitHub account. Keep the `main` branch.
+2. Before creating a Codespace, open your GitHub profile menu > **Settings > Codespaces** ([personal settings](https://github.com/settings/codespaces)). Change **Default idle timeout** from **30** to **180 minutes**, then **Save**.
+3. Return to **your fork**, select `main`, and choose **Code > Codespaces > Create codespace on main**.
+
+The [timeout setting](https://docs.github.com/en/codespaces/setting-your-user-preferences/setting-your-timeout-period-for-github-codespaces) applies to **new** Codespaces. If yours was already created, commit and push any changes before creating a new one with the updated timeout. Organization policy may enforce a shorter timeout. Longer idle time uses more billable compute or included quota; stop your Codespace when the workshop ends.
 
 ![GitHub repository with the Code menu open to Codespaces](../images/setup_code_space.png)
 
-In Codespaces, confirm GitHub Copilot is signed in. For a local machine, install VS Code, Python 3.11+ and Node.js 22+, then clone this repository.
+In Codespaces, confirm GitHub Copilot is signed in. For a local machine, install VS Code, Python 3.11+ and Node.js 22+, then clone **your fork**.
+
+## Install Python dependencies
+
+Open a terminal at the repository root. Create and activate a virtual environment, then install the workshop dependencies **before running any lab scripts**:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+In each new terminal, run `source .venv/bin/activate` again. On Windows PowerShell, use `python -m venv .venv` and `.venv\Scripts\Activate.ps1`.
+
+The root `requirements.txt` contains Python packages. [data/requirements.md](../data/requirements.md) describes the app requirements, not dependencies.
 
 ## Connect to Foundry
 
@@ -31,13 +49,13 @@ Copy `.env.template` to `.env` and fill in the endpoint, key and deployment valu
 cp .env.template .env
 ```
 
-Use the instructor-prepared Python environment and check configuration:
+With the virtual environment active, check configuration:
 
 ```bash
 python src/scripts/00_check_setup.py
 ```
 
-If a package is missing, ask the instructor to install the workshop dependencies.
+If a package is missing, confirm the virtual environment is active and rerun `python -m pip install -r requirements.txt`. Ask the instructor if installation fails.
 
 The labs use the prebuilt Content Understanding Layout analyzer; no CU model defaults or custom analyzer setup is needed.
 
