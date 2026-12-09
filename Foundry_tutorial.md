@@ -5,13 +5,15 @@ Full steps are in [`workshop_guideline/`](workshop_guideline/). Troubleshooting 
 ## Setup
 
 ```bash
-uv pip install --python "$(command -v python3)" -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 cp .env.template .env                                   # fill in Foundry values
 python src/scripts/02_content_understanding.py --setup  # once per resource
 python src/scripts/00_check_setup.py
 ```
 
-Use an existing Python environment. If the instructor provided a prepared environment, skip package installation. Participants need the **Foundry User** role on the project; ask the instructor to provision models or check access. The Contoso documents and rules are synthetic workshop data, not client policy.
+First fork the repository, set the Codespaces idle timeout to 180 minutes, and create a Codespace on your fork's `main` branch, as shown in [Lab 1](workshop_guideline/01_setup_lab.md). Install the root `requirements.txt`, not the app specification in [data/requirements.md](data/requirements.md). Participants need the **Foundry User** role on the project; ask the instructor to provision models or check access. The Contoso documents and rules are synthetic workshop data, not client policy.
 
 ## Scripts (`src/scripts/`)
 
@@ -41,7 +43,7 @@ Python uses the `.env` API key. The Foundry portal Code tab uses Entra ID (`az l
 
 - **Instructions** load automatically by workspace or matching file pattern; inspect **Chat: Open Customizations**.
 - **Skills** are repeatable workflows. Type `/` in Copilot Chat and select `/ap-acceptance-test`, or ask Copilot to use that skill.
-- **Bundled teaching skill:** review the [upstream source and license](.github/skills/teach/UPSTREAM.md). Invoke `/teach` explicitly from a separate disposable learning workspace using the Copilot CLI steps in Lab 3; it creates lesson files in the current directory.
+- **Bundled teaching skill:** review the [upstream source and license](.github/skills/teach/UPSTREAM.md). Invoke `/teach` explicitly in the workshop workspace as shown in Lab 3. It reads [MISSION.md](MISSION.md), [RESOURCES.md](RESOURCES.md) and [NOTES.md](NOTES.md), then creates lesson files in the current directory.
 - **Custom agents:** the repo includes read/search-only `code-review` and `security-review` profiles. Ask the main agent to delegate by intent, inspect the selected specialist, then compare with `Use the code-review subagent...`. Selecting an agent in the picker instead changes your active role.
 - **Delegation tools:** Copilot sessions use `task`; Local sessions can expose `runSubagent` / `#runSubagent`. Use the tool your harness provides.
 

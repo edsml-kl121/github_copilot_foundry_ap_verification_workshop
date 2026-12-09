@@ -30,13 +30,13 @@ The app only reads, compares and explains. It never approves, pays or changes th
 In Copilot Chat, choose **Plan** and use this prompt:
 
 ```text
-Build a local Thai AP review app based on data/requirements.txt.
+Build a local Thai AP review app based on data/requirements.md.
 Read the complete requirements and follow the repository instructions.
 ```
 
 Check the plan respects the repository instructions, then choose **Implement Plan**.
 
-The fictional dialogue in `data/meeting_transcript.txt` provides discovery context; it is not a real meeting transcript. The requirements file adds the workshop constraints and user-provided clarifications.
+The fictional dialogue in `data/meeting_transcript.md` provides discovery context; it is not a real meeting transcript. The [requirements document](../data/requirements.md) adds the workshop constraints and user-provided clarifications.
 
 ## Run and explore
 
@@ -51,7 +51,7 @@ Open `http://localhost:5173`. In this example, the initial app has three tabs: *
 
 The images in this section show one build *before* the fleet exercise. Your generated layout may differ. The UX review can identify misleading labels or stale chat context in this initial version; the later section describes one possible improvement.
 
-Every check should answer "where did this number come from, what was it compared with, and which rule applied" (`data/requirements.txt` section 6.1).
+Every check should answer "where did this number come from, what was it compared with, and which rule applied" (`data/requirements.md` section 6.1).
 
 ### 1. Review one invoice
 
@@ -121,7 +121,7 @@ With the app running, invoke `/teach` in VS Code Copilot Chat to learn the app a
 /teach Explain the architecture of the app we built, including its frontend, backend, and verify_invoice.
 ```
 
-The skill creates learning files in the workspace. Review them before keeping or committing them.
+The skill starts from [MISSION.md](../MISSION.md), [RESOURCES.md](../RESOURCES.md) and [NOTES.md](../NOTES.md) at the repository root. These define the workshop learning goal, trusted sources and teaching style. It creates lessons and learning records as you learn; review generated files before keeping or committing them.
 
 Next, open Copilot CLI in the VS Code integrated terminal and run:
 
