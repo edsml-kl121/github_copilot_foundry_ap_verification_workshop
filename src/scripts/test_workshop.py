@@ -136,6 +136,65 @@ class PythonWorkshopTests(unittest.TestCase):
             result = text2sql.text2sql(client, "เปรียบเทียบรายการจ่าย", {"chat_deployment": "test"})
         self.assertEqual(result["rows"], rows)
 
+    def test_text2sql_repairs_missing_item_column_with_failed_sql_and_error(self):
+        text2sql = importlib.import_module("src.scripts.04_text2sql")
+        for item_code, quantity in (("LOG-BKK-RYG", 100), ("LOG-FUEL", 5)):
+            with self.subTest(item_code=item_code):
+                bad_sql = (
+                    "SELECT SUM(quantity_received) AS received FROM grn_lines "
+                    f"WHERE po_number='PO-2026-0103' AND grn_lines.item_code='{item_code}'"
+                )
+                corrected_sql = (
+                    "SELECT SUM(g.quantity_received) AS received FROM grn_lines g "
+                    "JOIN po_lines p ON p.po_number=g.po_number AND p.line_no=g.line_no "
+                    f"WHERE g.po_number='PO-2026-0103' AND p.item_code='{item_code}'"
+                )
+                client = unittest.mock.Mock()
+                client.responses.create.side_effect = [
+                    SimpleNamespace(output_text=json.dumps({"sql": bad_sql, "reasoning": "first"})),
+                    SimpleNamespace(output_text=json.dumps({"sql": corrected_sql, "reasoning": "repair"})),
+                    SimpleNamespace(output_text=f"รับแล้ว {quantity} หน่วย"),
+                ]
+                result = text2sql.text2sql(client, f"รับ {item_code} ใน PO-2026-0103 กี่หน่วย",
+                                          {"chat_deployment": "test", "as_of_date": "2026-11-24"})
+                self.assertEqual(result["rows"], [{"received": quantity}])
+                self.assertEqual(result["sql"], corrected_sql)
+                self.assertEqual(result["reasoning"], "repair")
+                retry = client.responses.create.call_args_list[1].kwargs
+                self.assertIn(bad_sql, retry["input"])
+                self.assertIn("no such column: grn_lines.item_code", retry["input"])
+                self.assertIn("CREATE TABLE po_lines", retry["instructions"])
+                self.assertIn("CREATE TABLE grn_lines", retry["instructions"])
+                self.assertEqual(client.responses.create.call_count, 3)
+
+    def test_text2sql_stops_after_three_failed_queries_without_answering(self):
+        text2sql = importlib.import_module("src.scripts.04_text2sql")
+        client = unittest.mock.Mock()
+        conn = text2sql.open_database()
+        with patch.object(text2sql, "open_database", return_value=conn), \
+                patch.object(text2sql, "generate_sql",
+                             return_value={"sql": "SELECT missing_column FROM grn_lines",
+                                           "reasoning": "invalid"}) as generate:
+            with self.assertRaisesRegex(ValueError, "3.*missing_column"):
+                text2sql.text2sql(client, "คำถาม", {"chat_deployment": "test"})
+        self.assertEqual(generate.call_count, 3)
+        client.responses.create.assert_not_called()
+        with self.assertRaises(sqlite3.ProgrammingError):
+            conn.execute("SELECT 1")
+
+    def test_text2sql_checks_repaired_queries_before_execution(self):
+        text2sql = importlib.import_module("src.scripts.04_text2sql")
+        client = unittest.mock.Mock()
+        with patch.object(text2sql, "generate_sql", side_effect=[
+            {"sql": "SELECT missing_column FROM invoices", "reasoning": "invalid"},
+            {"sql": "DELETE FROM invoices", "reasoning": "unsafe repair"},
+            {"sql": "SELECT COUNT(*) AS count FROM invoices", "reasoning": "safe repair"},
+        ]):
+            result = text2sql.text2sql(client, "คำถาม", {"chat_deployment": "test"})
+        count = self.conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0]
+        self.assertEqual(result["rows"], [{"count": count}])
+        client.responses.create.assert_called_once()
+
     def test_four_source_documents_link_to_historical_records(self):
         documents = DATA / "four_source"
         invoice = json.loads((documents / "invoice-INV-BEL-7702.json").read_text(encoding="utf-8"))

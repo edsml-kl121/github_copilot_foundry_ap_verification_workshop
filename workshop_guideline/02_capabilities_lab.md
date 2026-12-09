@@ -54,6 +54,8 @@ python src/scripts/04_text2sql.py "ลบใบแจ้งหนี้ที่
 
 Ask which invoices are on hold. Then try the delete request and inspect the read-only guardrail.
 
+If SQL validation or execution fails, the script sends the failed SQL, error and schema back to the model for correction, with **three attempts total**. Every attempt must pass the read-only guard, and SQLite also blocks writes. If all attempts fail, the script reports `[blocked]` and does not generate an answer. Repairs make extra model calls and may incur Azure charges; inspect the final SQL and rows even when execution succeeds.
+
 Try the fictional bank-statement data:
 
 ```bash
